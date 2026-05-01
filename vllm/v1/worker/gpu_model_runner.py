@@ -549,8 +549,14 @@ class GPUModelRunner(
         self.comm_stream = torch.cuda.Stream()
 
         # SM partition (no-op unless VLLM_SM_PARTITION_SHM env var is set)
+        import sys as _sys
+        _sm_dbg = bool(os.environ.get("VLLM_SM_DEBUG"))
         from vllm.sm_partition.controller import get_controller as _get_sm_ctrl
         from vllm.sm_partition.shm_control import SMPartitionReader as _SMReader
+        _sm_env = os.environ.get("VLLM_SM_PARTITION_SHM", "")
+        if _sm_dbg:
+            print(f"[GPUModelRunner pid={os.getpid()}] "
+                  f"VLLM_SM_PARTITION_SHM={_sm_env!r}", file=_sys.stderr, flush=True)
         self._sm_ctrl = _get_sm_ctrl()
         self._sm_reader: "_SMReader | None" = None
         self._sm_stream: "torch.cuda.Stream | None" = None
@@ -561,6 +567,15 @@ class GPUModelRunner(
             # Dedicated non-default stream so libsmctrl_set_stream_mask has a valid handle
             self._sm_stream = torch.cuda.Stream()
             self._sm_ctrl.update_stream(self._sm_stream.cuda_stream)
+            if _sm_dbg:
+                print(f"[GPUModelRunner pid={os.getpid()}] SM ctrl OK "
+                      f"tpcs={self._sm_ctrl.total_tpcs} "
+                      f"stream=0x{self._sm_stream.cuda_stream:x} "
+                      f"reader={'OK' if self._sm_reader else 'NONE'}",
+                      file=_sys.stderr, flush=True)
+        elif _sm_dbg:
+            print(f"[GPUModelRunner pid={os.getpid()}] "
+                  f"SM ctrl is None — masking disabled", file=_sys.stderr, flush=True)
 
         # Input Batch
         # NOTE(Chen): Ideally, we should initialize the input batch inside
@@ -4996,6 +5011,18 @@ class GPUModelRunner(
                     slot_mapping=slot_mappings,
                 ),
             ):
+                # One-shot debug: print the actual current stream handle so we can
+                # verify it matches self._sm_stream (only fires on the first forward pass)
+                if bool(os.environ.get("VLLM_SM_DEBUG")) and not getattr(
+                        self, "_sm_stream_logged", False):
+                    import sys as _sys
+                    _cur = torch.cuda.current_stream().cuda_stream
+                    _exp = self._sm_stream.cuda_stream if self._sm_stream else 0
+                    print(f"[GPUModelRunner pid={os.getpid()}] execute_model "
+                          f"cur_stream=0x{_cur:x} expected=0x{_exp:x} "
+                          f"match={_cur == _exp}",
+                          file=_sys.stderr, flush=True)
+                    self._sm_stream_logged = True
                 outputs = self.model(
                     input_ids=input_ids,
                     positions=positions,
