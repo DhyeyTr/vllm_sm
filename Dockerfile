@@ -9,7 +9,7 @@ RUN cmake -B /workspace/libsmctrl/build \
           -G "Unix Makefiles" \
           -DCMAKE_BUILD_TYPE=Release \
           -S /workspace/libsmctrl && \
-    cmake --build /workspace/libsmctrl/build --target all -j$(nproc)
+    cmake --build /workspace/libsmctrl/build --target smctrl -j$(nproc)
 
 # Find where vllm is installed and patch it
 COPY vllm/sm_partition /tmp/sm_partition
