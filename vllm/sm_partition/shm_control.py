@@ -40,7 +40,10 @@ class SMPartitionControl:
 
     def close(self) -> None:
         self._shm.close()
-        self._shm.unlink()
+        try:
+            self._shm.unlink()
+        except FileNotFoundError:
+            pass
 
 
 class SMPartitionReader:
