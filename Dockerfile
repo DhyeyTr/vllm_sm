@@ -23,4 +23,6 @@ RUN VLLM_DIR=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__)
     cp    /tmp/gpu_model_runner.py $VLLM_DIR/v1/worker/gpu_model_runner.py && \
     cp    /tmp/envs.py             $VLLM_DIR/envs.py
 
+COPY tests /workspace/tests
+
 ENV LIBSMCTRL_PATH=/workspace/libsmctrl/build/libsmctrl.so
