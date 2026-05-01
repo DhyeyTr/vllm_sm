@@ -4,9 +4,8 @@ FROM vllm/vllm-openai:v0.17.0
 RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 
 COPY libsmctrl /workspace/libsmctrl
-RUN CUDA_ARCH=$(python -c "import torch; print(torch.cuda.get_device_capability()[0] * 10 + torch.cuda.get_device_capability()[1])") && \
-    cmake -B /workspace/libsmctrl/build \
-          -DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH \
+RUN cmake -B /workspace/libsmctrl/build \
+          -DCMAKE_CUDA_ARCHITECTURES=86 \
           -G "Unix Makefiles" \
           -DCMAKE_BUILD_TYPE=Release \
           -S /workspace/libsmctrl && \
