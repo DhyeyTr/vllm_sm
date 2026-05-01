@@ -15,10 +15,12 @@ RUN cmake -B /workspace/libsmctrl/build \
 COPY vllm/sm_partition /tmp/sm_partition
 COPY vllm/compilation/cuda_graph.py /tmp/cuda_graph.py
 COPY vllm/v1/worker/gpu_model_runner.py /tmp/gpu_model_runner.py
+COPY vllm/envs.py /tmp/envs.py
 
 RUN VLLM_DIR=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__))") && \
     cp -r /tmp/sm_partition        $VLLM_DIR/sm_partition && \
     cp    /tmp/cuda_graph.py       $VLLM_DIR/compilation/cuda_graph.py && \
-    cp    /tmp/gpu_model_runner.py $VLLM_DIR/v1/worker/gpu_model_runner.py
+    cp    /tmp/gpu_model_runner.py $VLLM_DIR/v1/worker/gpu_model_runner.py && \
+    cp    /tmp/envs.py             $VLLM_DIR/envs.py
 
 ENV LIBSMCTRL_PATH=/workspace/libsmctrl/build/libsmctrl.so
