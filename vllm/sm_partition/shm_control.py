@@ -1,0 +1,62 @@
+"""Shared-memory control plane for runtime SM partition changes.
+
+Usage (control process):
+    ctrl = SMPartitionControl("vllm_inst_a")
+    ctrl.set_fraction(0.0, 0.6)   # instance A owns TPCs 0–60%
+    ...
+    ctrl.set_fraction(0.0, 0.4)   # shrink at runtime, no restart needed
+    ctrl.close()
+
+Usage (vLLM worker process — read-only):
+    reader = SMPartitionReader("vllm_inst_a")
+    low, high = reader.get_range()   # returns integer TPC indices
+    reader.close()
+"""
+import numpy as np
+from multiprocessing.shared_memory import SharedMemory
+
+_DTYPE = np.float64          # two float64s: (low_frac, high_frac)
+_SIZE  = 2 * np.dtype(_DTYPE).itemsize  # 16 bytes
+
+
+class SMPartitionControl:
+    """Writer side: creates the shared memory segment and writes fractions."""
+
+    def __init__(self, name: str, total_tpcs: int = 42) -> None:
+        self.total_tpcs = total_tpcs
+        self._shm = SharedMemory(name=name, create=True, size=_SIZE)
+        self._arr = np.ndarray((2,), dtype=_DTYPE, buffer=self._shm.buf)
+        self._arr[:] = [0.0, 1.0]   # default: full GPU
+
+    def set_fraction(self, low_frac: float, high_frac: float) -> None:
+        """Set the TPC allocation as fractions of total_tpcs.
+
+        Example:
+            set_fraction(0.0, 0.6)  → TPCs 0 .. floor(0.6 * total)
+            set_fraction(0.6, 1.0)  → TPCs floor(0.6*total) .. total
+        """
+        self._arr[0] = max(0.0, min(1.0, low_frac))
+        self._arr[1] = max(0.0, min(1.0, high_frac))
+
+    def close(self) -> None:
+        self._shm.close()
+        self._shm.unlink()
+
+
+class SMPartitionReader:
+    """Reader side: attaches to an existing segment and returns TPC integers."""
+
+    def __init__(self, name: str, total_tpcs: int = 42) -> None:
+        self.total_tpcs = total_tpcs
+        self._shm = SharedMemory(name=name, create=False, size=_SIZE)
+        self._arr = np.ndarray((2,), dtype=_DTYPE, buffer=self._shm.buf)
+
+    def get_range(self) -> tuple[int, int]:
+        """Return (low_tpc, high_tpc) integer indices, always low < high."""
+        low  = max(0, int(self._arr[0] * self.total_tpcs))
+        high = min(self.total_tpcs,
+                   max(low + 1, int(self._arr[1] * self.total_tpcs)))
+        return low, high
+
+    def close(self) -> None:
+        self._shm.close()
