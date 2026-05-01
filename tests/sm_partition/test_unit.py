@@ -43,12 +43,8 @@ def test_sm_controller_calls_libsmctrl():
 
     mock_lib.libsmctrl_get_tpc_info_cuda.side_effect = _fake_tpc_info
     mock_lib.libsmctrl_make_mask.return_value = 0
-    mock_lib.libsmctrl_set_stream_mask.return_value = 0
 
-    with patch("ctypes.CDLL", return_value=mock_lib), \
-         patch("torch.cuda.current_stream") as mock_stream:
-        mock_stream.return_value.cuda_stream = 0xDEADBEEF
-
+    with patch("ctypes.CDLL", return_value=mock_lib):
         import importlib
         import vllm.sm_partition.controller as mod
         importlib.reload(mod)
@@ -58,7 +54,7 @@ def test_sm_controller_calls_libsmctrl():
 
         ctrl.set_tpc_range(0, 25)
         mock_lib.libsmctrl_make_mask.assert_called_once()
-        mock_lib.libsmctrl_set_stream_mask.assert_called_once()
+        mock_lib.libsmctrl_set_global_mask.assert_called_once()
 
         assert ctrl._last_low == 0 and ctrl._last_high == 25
         assert not ctrl.changed(0, 25)

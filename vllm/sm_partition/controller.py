@@ -3,21 +3,18 @@ import ctypes
 import os
 from pathlib import Path
 
-import torch
-
 _DEFAULT_LIB = Path(__file__).parents[3] / "libsmctrl/build/libsmctrl.so"
 
 
 class SMController:
-    """Wraps libsmctrl to set the TPC mask on the current CUDA stream."""
+    """Wraps libsmctrl to set the TPC mask process-wide via global mask."""
 
     def __init__(self) -> None:
         path = os.environ.get("LIBSMCTRL_PATH", str(_DEFAULT_LIB))
         self._lib = ctypes.CDLL(path)
 
-        self._lib.libsmctrl_set_stream_mask.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint64]
-        self._lib.libsmctrl_set_stream_mask.restype = ctypes.c_int
+        self._lib.libsmctrl_set_global_mask.argtypes = [ctypes.c_uint64]
+        self._lib.libsmctrl_set_global_mask.restype = None
 
         self._lib.libsmctrl_make_mask.argtypes = [
             ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint32, ctypes.c_uint32]
@@ -38,15 +35,12 @@ class SMController:
         self._last_high: int = self.total_tpcs
 
     def set_tpc_range(self, low: int, high: int) -> None:
-        """Enable TPCs [low, high) on the current CUDA stream; mask off all others."""
+        """Enable TPCs [low, high) for all streams in this process."""
         low  = max(0, min(low,  self.total_tpcs - 1))
         high = max(low + 1, min(high, self.total_tpcs))
         mask = ctypes.c_uint64(0)
         self._lib.libsmctrl_make_mask(ctypes.byref(mask), low, high)
-        stream_ptr = torch.cuda.current_stream().cuda_stream
-        ret = self._lib.libsmctrl_set_stream_mask(ctypes.c_void_p(stream_ptr), mask)
-        if ret != 0:
-            raise OSError(ret, f"libsmctrl_set_stream_mask returned {ret}")
+        self._lib.libsmctrl_set_global_mask(mask)
         self._last_low, self._last_high = low, high
 
     def changed(self, low: int, high: int) -> bool:
