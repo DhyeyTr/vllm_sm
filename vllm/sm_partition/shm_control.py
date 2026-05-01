@@ -53,6 +53,14 @@ class SMPartitionReader:
         self.total_tpcs = total_tpcs
         self._shm = SharedMemory(name=name, create=False, size=_SIZE)
         self._arr = np.ndarray((2,), dtype=_DTYPE, buffer=self._shm.buf)
+        # Reader never owns the segment — writer calls unlink. Unregister so
+        # that resource_tracker doesn't warn when the worker exits without
+        # an explicit close().
+        try:
+            from multiprocessing import resource_tracker as _rt
+            _rt.unregister(f"/{self._shm.name}", "shared_memory")
+        except Exception:
+            pass
 
     def get_range(self) -> tuple[int, int]:
         """Return (low_tpc, high_tpc) integer indices, always low < high."""

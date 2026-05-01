@@ -2,8 +2,7 @@
 
 Prerequisites:
   - MPS daemon running  (bash /path/to/BulletServe/scripts/start_mps.sh)
-  - libsmctrl.so built  (make -C /path/to/BulletServe/csrc build)
-  - vLLM installed in editable mode  (pip install -e . --no-build-isolation)
+  - libsmctrl.so built
   - LIBSMCTRL_PATH set if libsmctrl.so is not at the default location
 
 Run:
@@ -11,10 +10,14 @@ Run:
   # or
   pytest tests/sm_partition/test_dynamic_repartition.py -s
 
-Why prefill-heavy workloads?
-  Decode at batch_size=1 is always memory-BW bound (SM count doesn't matter).
-  Prefill with long prompts is compute-bound (O(n^2*d) FLOPs vs O(n*d) memory),
-  so TPC restriction produces a measurable latency increase.
+Why 32 concurrent prefill-heavy requests?
+  Decode at batch=1 is memory-bandwidth bound — SM count doesn't matter.
+  Prefill with long prompts is O(n^2*d) compute vs O(n*d) memory per layer.
+  At N=32, 480-token prompts: arithmetic intensity ~1280 FLOPS/byte >> A6000
+  roofline (~390), so the prefill step is fully compute-bound and TPC restriction
+  produces a clear ~4× latency increase.
+  --max-num-batched-tokens 16384 ensures all 32 × 480 = 15360 tokens go through
+  in a single forward pass so the batch is not split.
 """
 import concurrent.futures
 import json
@@ -26,19 +29,20 @@ import time
 import urllib.error
 import urllib.request
 
-SHM_NAME  = "vllm_sm_test"
-MODEL     = "facebook/opt-1.3b"   # enough params to saturate SMs during prefill
-PORT      = 18765
+SHM_NAME     = "vllm_sm_test"
+MODEL        = "facebook/opt-1.3b"
+PORT         = 18765
+N_CONCURRENT = 32   # forces compute-bound prefill batch on A6000
 
-# ~480 tokens — long enough to make prefill compute-bound on OPT-1.3B
-_BASE_SENTENCE = (
+# ~480 tokens — long enough to be compute-bound during prefill
+_BASE = (
     "The quick brown fox jumps over the lazy dog near the river bank. "
     "Scientists have discovered that quantum entanglement allows particles "
     "to be correlated across large distances instantaneously. "
     "The global economy is influenced by many factors including trade policy, "
     "technological innovation, and geopolitical stability. "
 )
-LONG_PROMPT = (_BASE_SENTENCE * 8).strip()  # ~480 tokens
+LONG_PROMPT = (_BASE * 8).strip()
 
 
 def _wait_for_server(timeout: int = 180) -> None:
@@ -57,7 +61,7 @@ def _send_one(prompt: str) -> None:
     payload = json.dumps({
         "model": MODEL,
         "prompt": prompt,
-        "max_tokens": 16,    # minimal decode; workload is prefill-dominated
+        "max_tokens": 16,   # minimal decode; workload is prefill-dominated
         "temperature": 0.0,
     }).encode()
     req = urllib.request.Request(
@@ -68,24 +72,25 @@ def _send_one(prompt: str) -> None:
     urllib.request.urlopen(req, timeout=120).read()
 
 
-def _time_batch(n: int = 8) -> float:
-    """Send n requests concurrently and return total wall time / n.
+def _time_batch(n: int = N_CONCURRENT) -> float:
+    """Return total wall-clock seconds for n concurrent prefill requests.
 
-    Concurrent requests force vLLM to batch prefills together, increasing
-    compute intensity and making SM restriction more visible.
-    Each request uses a slightly different prompt to defeat prefix caching.
+    All n requests are fired simultaneously so vLLM batches them into one
+    (or very few) forward passes. With SM restriction, those passes take
+    proportionally longer — the total wall time reflects compute throughput.
+    Each prompt is unique to defeat prefix caching.
     """
     prompts = [LONG_PROMPT + f" Request number {i}." for i in range(n)]
     t0 = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=n) as ex:
         futures = [ex.submit(_send_one, p) for p in prompts]
         for f in concurrent.futures.as_completed(futures):
-            f.result()  # re-raise on error
-    return (time.perf_counter() - t0) / n
+            f.result()   # re-raise on error
+    return time.perf_counter() - t0   # total wall time, not per-request
 
 
 def _warmup(n: int = 4) -> None:
-    """Discard n sequential requests to let vLLM finish CUDA graph compilation."""
+    """Sequential warmup requests to flush CUDA JIT / first-step overhead."""
     for i in range(n):
         _send_one(LONG_PROMPT + f" Warmup {i}.")
 
@@ -94,7 +99,7 @@ def test_dynamic_sm_repartition() -> None:
     from vllm.sm_partition.shm_control import SMPartitionControl
 
     ctrl = SMPartitionControl(SHM_NAME)
-    ctrl.set_fraction(0.0, 1.0)  # start: full GPU
+    ctrl.set_fraction(0.0, 1.0)   # start: full GPU
 
     env = {
         **os.environ,
@@ -114,7 +119,8 @@ def test_dynamic_sm_repartition() -> None:
             "--port", str(PORT),
             "--enforce-eager",
             "--gpu-memory-utilization", "0.45",
-            "--no-enable-prefix-caching",   # prevent cache hits from hiding SM effect
+            "--max-num-batched-tokens", "16384",   # fit all 32×480 in one step
+            "--no-enable-prefix-caching",           # prevent cache hits masking SM effect
         ],
         env=env,
     )
@@ -122,36 +128,36 @@ def test_dynamic_sm_repartition() -> None:
     try:
         _wait_for_server()
 
-        # ── Warmup: let CUDA JIT / attention kernels fully initialise ──────
+        # ── Warmup ───────────────────────────────────────────────────────
         print("\nWarming up...")
         _warmup(4)
 
-        # ── Baseline: full GPU (42 TPCs on A6000) ─────────────────────────
+        # ── Baseline: full GPU (42 TPCs on A6000) ────────────────────────
         ctrl.set_fraction(0.0, 1.0)
-        time.sleep(0.3)
-        t_full = _time_batch(8)
-        print(f"Full GPU  (100%): {t_full * 1000:.1f} ms/req")
+        time.sleep(1.0)
+        t_full = _time_batch()
+        print(f"Full GPU  (100%): {t_full * 1000:.0f} ms total for {N_CONCURRENT} reqs")
 
-        # ── Reduce to ~25% of TPCs (~10 TPCs) ─────────────────────────────
+        # ── Reduce to ~25% of TPCs (~10 TPCs) ────────────────────────────
         ctrl.set_fraction(0.0, 0.25)
-        time.sleep(0.3)
-        _warmup(2)           # let first request after mask change flush through
-        t_quarter = _time_batch(8)
-        print(f"Quarter GPU (25%): {t_quarter * 1000:.1f} ms/req")
+        time.sleep(1.0)
+        _warmup(4)
+        t_quarter = _time_batch()
+        print(f"Quarter GPU (25%): {t_quarter * 1000:.0f} ms total for {N_CONCURRENT} reqs")
 
-        # ── Restore to full GPU ────────────────────────────────────────────
+        # ── Restore to full GPU ───────────────────────────────────────────
         ctrl.set_fraction(0.0, 1.0)
-        time.sleep(0.3)
-        _warmup(2)
-        t_restore = _time_batch(8)
-        print(f"Restored  (100%): {t_restore * 1000:.1f} ms/req")
+        time.sleep(1.0)
+        _warmup(4)
+        t_restore = _time_batch()
+        print(f"Restored  (100%): {t_restore * 1000:.0f} ms total for {N_CONCURRENT} reqs")
 
-        assert t_quarter > t_full * 1.2, (
-            f"Expected ≥20% higher latency at 25% SM, got "
-            f"{t_quarter * 1000:.1f} ms vs {t_full * 1000:.1f} ms baseline")
-        assert t_restore < t_quarter * 0.9, (
-            f"Expected latency to recover (≤90% of restricted) after restore, got "
-            f"{t_restore * 1000:.1f} ms vs {t_quarter * 1000:.1f} ms")
+        assert t_quarter > t_full * 1.5, (
+            f"Expected ≥50% higher total time at 25% SM, got "
+            f"{t_quarter * 1000:.0f} ms vs {t_full * 1000:.0f} ms baseline")
+        assert t_restore < t_quarter * 0.75, (
+            f"Expected total time to recover (≤75% of restricted) after restore, got "
+            f"{t_restore * 1000:.0f} ms vs {t_quarter * 1000:.0f} ms")
 
         print("\nPASS: dynamic SM repartitioning verified")
     finally:
