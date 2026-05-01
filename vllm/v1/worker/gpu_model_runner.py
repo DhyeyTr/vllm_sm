@@ -9,7 +9,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import reduce
@@ -553,10 +553,14 @@ class GPUModelRunner(
         from vllm.sm_partition.shm_control import SMPartitionReader as _SMReader
         self._sm_ctrl = _get_sm_ctrl()
         self._sm_reader: "_SMReader | None" = None
+        self._sm_stream: "torch.cuda.Stream | None" = None
         if self._sm_ctrl is not None:
             _shm_name = os.environ.get("VLLM_SM_PARTITION_SHM", "")
             if _shm_name:
                 self._sm_reader = _SMReader(_shm_name, self._sm_ctrl.total_tpcs)
+            # Dedicated non-default stream so libsmctrl_set_stream_mask has a valid handle
+            self._sm_stream = torch.cuda.Stream()
+            self._sm_ctrl.update_stream(self._sm_stream.cuda_stream)
 
         # Input Batch
         # NOTE(Chen): Ideally, we should initialize the input batch inside
@@ -4973,9 +4977,13 @@ class GPUModelRunner(
 
             if self._sm_ctrl is not None and self._sm_reader is not None:
                 _low, _high = self._sm_reader.get_range()
-                self._sm_ctrl.set_tpc_range(_low, _high)
+                if self._sm_ctrl.changed(_low, _high):
+                    self._sm_ctrl.set_tpc_range(_low, _high)
 
+            _stream_ctx = (torch.cuda.stream(self._sm_stream)
+                           if self._sm_stream is not None else nullcontext())
             with (
+                _stream_ctx,
                 self.maybe_randomize_inputs(input_ids, inputs_embeds),
                 set_forward_context(
                     attn_metadata,

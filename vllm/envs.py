@@ -471,6 +471,9 @@ def get_env_or_set_default(
 logger = logging.getLogger(__name__)
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    # SM partition control plane: name of the POSIX shared-memory segment
+    # written by the control process to set TPC fractions at runtime.
+    "VLLM_SM_PARTITION_SHM": lambda: os.getenv("VLLM_SM_PARTITION_SHM", ""),
     # ================== Installation Time Env Vars ==================
     # Target device of vLLM, supporting [cuda (by default),
     # rocm, cpu]
