@@ -1,9 +1,17 @@
 """libsmctrl ctypes wrapper for runtime SM (TPC) partitioning."""
 import ctypes
 import os
+import sys
 from pathlib import Path
 
 _DEFAULT_LIB = Path(__file__).parents[3] / "libsmctrl/build/libsmctrl.so"
+
+# Set VLLM_SM_DEBUG=1 to print mask values and libsmctrl return codes.
+_DEBUG = bool(os.environ.get("VLLM_SM_DEBUG", ""))
+
+
+def _log(msg: str) -> None:
+    print(f"[SMController pid={os.getpid()}] {msg}", file=sys.stderr, flush=True)
 
 
 class SMController:
@@ -42,6 +50,8 @@ class SMController:
     def update_stream(self, stream_handle: int) -> None:
         """Register the dedicated non-default CUDA stream and apply current mask."""
         self._stream_handle = stream_handle
+        if _DEBUG:
+            _log(f"update_stream(handle=0x{stream_handle:x}) total_tpcs={self.total_tpcs}")
         self.set_tpc_range(self._last_low, self._last_high)
 
     def set_tpc_range(self, low: int, high: int) -> None:
@@ -50,13 +60,20 @@ class SMController:
         high = max(low + 1, min(high, self.total_tpcs))
         mask = ctypes.c_uint64(0)
         self._lib.libsmctrl_make_mask(ctypes.byref(mask), low, high)
+        if _DEBUG:
+            _log(f"set_tpc_range({low},{high}) mask=0x{mask.value:016x} "
+                 f"stream=0x{self._stream_handle:x}")
         if self._stream_handle != 0:
             ret = self._lib.libsmctrl_set_stream_mask(
                 ctypes.c_void_p(self._stream_handle), mask)
+            if _DEBUG:
+                _log(f"  set_stream_mask → ret={ret}")
             if ret != 0:
                 raise OSError(ret, f"libsmctrl_set_stream_mask returned {ret}")
         else:
             self._lib.libsmctrl_set_global_mask(mask)
+            if _DEBUG:
+                _log("  set_global_mask (no stream registered)")
         self._last_low, self._last_high = low, high
 
     def changed(self, low: int, high: int) -> bool:
