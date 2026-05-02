@@ -4992,6 +4992,17 @@ class GPUModelRunner(
 
             if self._sm_ctrl is not None and self._sm_reader is not None:
                 _low, _high = self._sm_reader.get_range()
+                if bool(os.environ.get("VLLM_SM_DEBUG")):
+                    import sys as _sys
+                    _call_n = getattr(self, "_sm_call_n", 0) + 1
+                    self._sm_call_n = _call_n
+                    if _call_n <= 20 or _call_n % 50 == 0:
+                        print(
+                            f"[GPUModelRunner pid={os.getpid()}] "
+                            f"call#{_call_n} range=({_low},{_high}) "
+                            f"last=({self._sm_ctrl._last_low},{self._sm_ctrl._last_high}) "
+                            f"changed={self._sm_ctrl.changed(_low,_high)}",
+                            file=_sys.stderr, flush=True)
                 if self._sm_ctrl.changed(_low, _high):
                     self._sm_ctrl.set_tpc_range(_low, _high)
 
