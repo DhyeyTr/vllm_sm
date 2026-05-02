@@ -5447,13 +5447,25 @@ class GPUModelRunner(
             # making the TPC mask irrelevant. Capturing directly on _sm_stream
             # ensures replay() runs on _sm_stream where the mask applies.
             with torch.cuda.stream(self._sm_stream):
-                for runtime_mode, batch_descs in (
-                    self.cudagraph_dispatcher.get_capture_descs()
-                ):
+                capture_descs = list(self.cudagraph_dispatcher.get_capture_descs())
+                logger.debug(
+                    "Re-capture: %d mode-group(s) to process on _sm_stream",
+                    len(capture_descs),
+                )
+                for runtime_mode, batch_descs in capture_descs:
+                    logger.debug(
+                        "Re-capture group: mode=%s n_descs=%d",
+                        runtime_mode.name, len(batch_descs),
+                    )
                     self._capture_cudagraphs(
                         batch_descriptors=batch_descs,
                         cudagraph_runtime_mode=runtime_mode,
+                        skip_warmup=True,
                     )
+                    logger.debug(
+                        "Re-capture group done: mode=%s", runtime_mode.name,
+                    )
+                logger.debug("Re-capture: all groups done, synchronizing...")
                 torch.cuda.synchronize()
         finally:
             set_cudagraph_capturing_enabled(False)
@@ -5464,6 +5476,7 @@ class GPUModelRunner(
         self,
         batch_descriptors: list[BatchDescriptor],
         cudagraph_runtime_mode: CUDAGraphMode,
+        skip_warmup: bool = False,
     ):
         assert (
             cudagraph_runtime_mode != CUDAGraphMode.NONE
@@ -5515,7 +5528,19 @@ class GPUModelRunner(
                 )
             )
 
-            for _ in range(self.compilation_config.cudagraph_num_of_warmups):
+            num_warmups = (
+                0 if skip_warmup
+                else self.compilation_config.cudagraph_num_of_warmups
+            )
+            if skip_warmup:
+                logger.debug(
+                    "skip_warmup=True: skipping %d warmup(s) for "
+                    "(%s, ntok=%d)",
+                    self.compilation_config.cudagraph_num_of_warmups,
+                    cudagraph_runtime_mode.name,
+                    num_tokens,
+                )
+            for _ in range(num_warmups):
                 # Use CUDAGraphRuntimeStyle.NONE (default) for warmup.
                 # But be careful, warm up with `NONE` is orthogonal to
                 # if we want to warm up attention or not. This is
@@ -5530,12 +5555,20 @@ class GPUModelRunner(
                 )
 
             # Capture run
+            logger.debug(
+                "Starting graph capture: mode=%s ntok=%d microbatch=%s",
+                cudagraph_runtime_mode.name, num_tokens, allow_microbatching,
+            )
             dummy_run(
                 num_tokens,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
                 allow_microbatching=allow_microbatching,
                 num_active_loras=num_active_loras,
                 is_graph_capturing=True,
+            )
+            logger.debug(
+                "Graph capture done: mode=%s ntok=%d",
+                cudagraph_runtime_mode.name, num_tokens,
             )
         self.maybe_remove_all_loras(self.lora_config)
 
