@@ -262,7 +262,15 @@ class CUDAGraphWrapper:
             # runtime modes.
             _ctrl = _get_sm_ctrl()
             if _ctrl is not None:
-                _apply_sm_mask(_ctrl)
+                if torch.cuda.is_current_stream_capturing():
+                    logger.debug(
+                        "Skipping _apply_sm_mask inside graph capture context "
+                        "(mode=%s, wrapper=%s)",
+                        cudagraph_runtime_mode,
+                        self.runtime_mode.name,
+                    )
+                else:
+                    _apply_sm_mask(_ctrl)
             return self.runnable(*args, **kwargs)
 
         assert batch_descriptor is not None
@@ -323,6 +331,12 @@ class CUDAGraphWrapper:
                     _apply_sm_mask(_ctrl)
                     entry.captured_sm_range = (
                         _ctrl._last_low, _ctrl._last_high)
+                    logger.debug(
+                        "Baking SM range (%d, %d) into cudagraph (%s, %s)",
+                        _ctrl._last_low, _ctrl._last_high,
+                        self.runtime_mode.name,
+                        entry.batch_descriptor,
+                    )
 
                 # mind-exploding: carefully manage the reference and memory.
                 with torch.cuda.graph(
