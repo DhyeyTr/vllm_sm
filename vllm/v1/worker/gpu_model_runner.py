@@ -23,7 +23,11 @@ from tqdm import tqdm
 
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cuda_graph import (
+    CUDAGraphStat,
+    CUDAGraphWrapper,
+    clear_all_graph_entries,
+)
 from vllm.compilation.monitor import set_cudagraph_capturing_enabled
 from vllm.config import (
     CompilationMode,
@@ -3623,13 +3627,15 @@ class GPUModelRunner(
         # When spec decode is enabled, delay clearing connector metadata
         # until after draft model runs in sample_tokens.
         clear_kv_metadata = self.speculative_config is None
-        # SM partition: apply mask directly only in eager mode.
-        # In CUDA graph mode CUDAGraphWrapper handles mask + re-capture.
-        if (self._sm_ctrl is not None and self._sm_reader is not None
-                and cudagraph_mode == CUDAGraphMode.NONE):
+        if self._sm_ctrl is not None and self._sm_reader is not None:
             _sm_low, _sm_high = self._sm_reader.get_range()
             if self._sm_ctrl.changed(_sm_low, _sm_high):
-                self._sm_ctrl.set_tpc_range(_sm_low, _sm_high)
+                if cudagraph_mode != CUDAGraphMode.NONE:
+                    # CUDA graph mode: re-capture all graphs with new TPC range.
+                    self._recapture_cudagraphs_for_sm_change()
+                else:
+                    # Eager mode: just update the stream mask.
+                    self._sm_ctrl.set_tpc_range(_sm_low, _sm_high)
         _sm_stream_ctx = (torch.cuda.stream(self._sm_stream)
                           if self._sm_stream is not None else nullcontext())
         with (
@@ -5404,6 +5410,39 @@ class GPUModelRunner(
             scope="local",
         )
         return cuda_graph_size
+
+    def _recapture_cudagraphs_for_sm_change(self) -> None:
+        """Re-capture all CUDA graphs after an SM partition change.
+
+        Applies the new TPC range to _sm_stream, clears the cached graphs,
+        then re-runs the capture loop used during initialization. Blocks the
+        current inference request while re-capturing (~5–30 s for most models).
+        """
+        assert self._sm_ctrl is not None and self._sm_reader is not None
+        low, high = self._sm_reader.get_range()
+        self._sm_ctrl.set_tpc_range(low, high)
+        logger.info(
+            "SM partition changed to (%d, %d); re-capturing CUDA graphs "
+            "(this will take a few seconds).",
+            low, high,
+        )
+        clear_all_graph_entries()
+        gc.collect()
+        set_cudagraph_capturing_enabled(True)
+        try:
+            with graph_capture(device=self.device):
+                for runtime_mode, batch_descs in (
+                    self.cudagraph_dispatcher.get_capture_descs()
+                ):
+                    self._capture_cudagraphs(
+                        batch_descriptors=batch_descs,
+                        cudagraph_runtime_mode=runtime_mode,
+                    )
+                torch.cuda.synchronize()
+        finally:
+            set_cudagraph_capturing_enabled(False)
+        gc.collect()
+        logger.info("CUDA graph re-capture complete.")
 
     def _capture_cudagraphs(
         self,

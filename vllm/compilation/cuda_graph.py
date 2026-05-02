@@ -3,6 +3,7 @@
 
 import dataclasses
 import os as _os
+import weakref as _weakref
 from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -28,6 +29,16 @@ logger = init_logger(__name__)
 
 _sm_reader: "_SMReader | None" = None
 _last_sm_range: "tuple[int, int] | None" = None
+
+_all_wrappers: "list[_weakref.ref[CUDAGraphWrapper]]" = []
+
+
+def clear_all_graph_entries() -> None:
+    """Clear every CUDAGraphWrapper's entry cache to force full re-capture."""
+    for ref in list(_all_wrappers):
+        wrapper = ref()
+        if wrapper is not None:
+            wrapper.concrete_cudagraph_entries.clear()
 
 
 def _read_sm_range(ctrl) -> "tuple[int, int]":
@@ -219,6 +230,7 @@ class CUDAGraphWrapper:
         # the entries for different batch descriptors that we need to capture
         # cudagraphs for.
         self.concrete_cudagraph_entries: dict[BatchDescriptor, CUDAGraphEntry] = {}
+        _all_wrappers.append(_weakref.ref(self))
 
     def __getattr__(self, key: str) -> Any:
         # allow accessing the attributes of the runnable.
@@ -361,14 +373,16 @@ class CUDAGraphWrapper:
             low, high = _read_sm_range(_ctrl)
             if (entry.captured_sm_range is not None
                     and entry.captured_sm_range != (low, high)):
-                # Mask is baked into QMDs at capture time, so a changed
-                # partition requires re-capture with the new mask.
-                # Compare against the per-entry captured range (not the global
-                # _ctrl._last_low/_last_high, which may have been updated by
-                # the eager prefill path and would mask the change).
-                self.concrete_cudagraph_entries.clear()
-                _ctrl.set_tpc_range(low, high)
-                return self(*args, **kwargs)
+                # execute_model should have triggered re-capture before reaching
+                # here. This branch is a safety net for any edge case that slips
+                # through (e.g., partition changed mid-forward).
+                logger.warning(
+                    "SM range changed %s → %s without prior re-capture; "
+                    "falling back to eager for this request.",
+                    entry.captured_sm_range, (low, high),
+                )
+                _apply_sm_mask(_ctrl)
+                return self.runnable(*args, **kwargs)
             _ctrl.set_tpc_range(low, high)
 
         entry.cudagraph.replay()
