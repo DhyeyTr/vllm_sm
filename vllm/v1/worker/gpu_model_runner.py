@@ -5415,22 +5415,38 @@ class GPUModelRunner(
         """Re-capture all CUDA graphs after an SM partition change.
 
         Applies the new TPC range to _sm_stream, clears the cached graphs,
-        then re-runs the capture loop used during initialization. Blocks the
-        current inference request while re-capturing (~5–30 s for most models).
+        then re-runs the capture loop. Graphs are captured directly on
+        _sm_stream (bypassing graph_capture's fresh-stream creation) so that
+        replay() also runs on _sm_stream where the TPC mask takes effect.
+
+        Blocks the current inference request while re-capturing (~5-30s).
         """
         assert self._sm_ctrl is not None and self._sm_reader is not None
         low, high = self._sm_reader.get_range()
+
+        # Flush all in-flight GPU work before patching the stream mask or
+        # destroying the old CUDA graph objects. If a previous graph replay
+        # is still executing while we free pool memory, the GPU will fault.
+        torch.cuda.synchronize()
+
         self._sm_ctrl.set_tpc_range(low, high)
         logger.info(
             "SM partition changed to (%d, %d); re-capturing CUDA graphs "
             "(this will take a few seconds).",
             low, high,
         )
+
         clear_all_graph_entries()
-        gc.collect()
+        gc.collect()  # destroy old torch.cuda.CUDAGraph Python objects promptly
+
         set_cudagraph_capturing_enabled(True)
         try:
-            with graph_capture(device=self.device):
+            # Capture on _sm_stream, not on graph_capture()'s fresh stream.
+            # graph_capture() switches to a brand-new stream, so graphs
+            # captured inside it replay on that stream — not _sm_stream —
+            # making the TPC mask irrelevant. Capturing directly on _sm_stream
+            # ensures replay() runs on _sm_stream where the mask applies.
+            with torch.cuda.stream(self._sm_stream):
                 for runtime_mode, batch_descs in (
                     self.cudagraph_dispatcher.get_capture_descs()
                 ):
