@@ -3631,12 +3631,12 @@ class GPUModelRunner(
         if self._sm_ctrl is not None and self._sm_reader is not None:
             _sm_low, _sm_high = self._sm_reader.get_range()
             if self._sm_ctrl.changed(_sm_low, _sm_high):
-                if cudagraph_mode != CUDAGraphMode.NONE:
-                    # CUDA graph mode: re-capture all graphs with new TPC range.
-                    self._recapture_cudagraphs_for_sm_change()
-                else:
-                    # Eager mode: just update the stream mask.
-                    self._sm_ctrl.set_tpc_range(_sm_low, _sm_high)
+                # Always re-capture regardless of cudagraph_mode: a NONE-mode
+                # batch must not silently advance _last_low/_last_high without
+                # invalidating graph entries, or the next graph-mode batch skips
+                # re-capture and the safety-net eager fallback causes an
+                # input-address mismatch in nested PIECEWISE wrappers.
+                self._recapture_cudagraphs_for_sm_change()
         _sm_stream_ctx = (torch.cuda.stream(self._sm_stream)
                           if self._sm_stream is not None else nullcontext())
         with (
