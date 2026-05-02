@@ -3623,7 +3623,14 @@ class GPUModelRunner(
         # When spec decode is enabled, delay clearing connector metadata
         # until after draft model runs in sample_tokens.
         clear_kv_metadata = self.speculative_config is None
+        if self._sm_ctrl is not None and self._sm_reader is not None:
+            _sm_low, _sm_high = self._sm_reader.get_range()
+            if self._sm_ctrl.changed(_sm_low, _sm_high):
+                self._sm_ctrl.set_tpc_range(_sm_low, _sm_high)
+        _sm_stream_ctx = (torch.cuda.stream(self._sm_stream)
+                          if self._sm_stream is not None else nullcontext())
         with (
+            _sm_stream_ctx,
             set_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -4990,26 +4997,7 @@ class GPUModelRunner(
                 if num_tokens_across_dp is not None:
                     num_tokens_across_dp[:] = num_tokens_padded
 
-            if self._sm_ctrl is not None and self._sm_reader is not None:
-                _low, _high = self._sm_reader.get_range()
-                if bool(os.environ.get("VLLM_SM_DEBUG")):
-                    import sys as _sys
-                    _call_n = getattr(self, "_sm_call_n", 0) + 1
-                    self._sm_call_n = _call_n
-                    if _call_n <= 20 or _call_n % 50 == 0:
-                        print(
-                            f"[GPUModelRunner pid={os.getpid()}] "
-                            f"call#{_call_n} range=({_low},{_high}) "
-                            f"last=({self._sm_ctrl._last_low},{self._sm_ctrl._last_high}) "
-                            f"changed={self._sm_ctrl.changed(_low,_high)}",
-                            file=_sys.stderr, flush=True)
-                if self._sm_ctrl.changed(_low, _high):
-                    self._sm_ctrl.set_tpc_range(_low, _high)
-
-            _stream_ctx = (torch.cuda.stream(self._sm_stream)
-                           if self._sm_stream is not None else nullcontext())
             with (
-                _stream_ctx,
                 self.maybe_randomize_inputs(input_ids, inputs_embeds),
                 set_forward_context(
                     attn_metadata,
@@ -5022,18 +5010,6 @@ class GPUModelRunner(
                     slot_mapping=slot_mappings,
                 ),
             ):
-                # One-shot debug: print the actual current stream handle so we can
-                # verify it matches self._sm_stream (only fires on the first forward pass)
-                if bool(os.environ.get("VLLM_SM_DEBUG")) and not getattr(
-                        self, "_sm_stream_logged", False):
-                    import sys as _sys
-                    _cur = torch.cuda.current_stream().cuda_stream
-                    _exp = self._sm_stream.cuda_stream if self._sm_stream else 0
-                    print(f"[GPUModelRunner pid={os.getpid()}] execute_model "
-                          f"cur_stream=0x{_cur:x} expected=0x{_exp:x} "
-                          f"match={_cur == _exp}",
-                          file=_sys.stderr, flush=True)
-                    self._sm_stream_logged = True
                 outputs = self.model(
                     input_ids=input_ids,
                     positions=positions,
