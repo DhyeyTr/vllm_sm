@@ -314,6 +314,16 @@ class CUDAGraphWrapper:
                 # Ensure any pre-capture prefetches from offloader are complete.
                 get_offloader().sync_prev_onload()
 
+                # Apply SM mask BEFORE entering graph recording mode.
+                # libsmctrl writes to the stream struct at a fixed offset; doing
+                # so while the stream is in CUDA-graph recording mode can corrupt
+                # CUDA's internal capture state, causing cudaErrorIllegalAddress.
+                _ctrl = _get_sm_ctrl()
+                if _ctrl is not None:
+                    _apply_sm_mask(_ctrl)
+                    entry.captured_sm_range = (
+                        _ctrl._last_low, _ctrl._last_high)
+
                 # mind-exploding: carefully manage the reference and memory.
                 with torch.cuda.graph(
                     cudagraph,
@@ -321,11 +331,6 @@ class CUDAGraphWrapper:
                     stream=current_stream(),
                 ):
                     # `output` is managed by pytorch's cudagraph pool
-                    _ctrl = _get_sm_ctrl()
-                    if _ctrl is not None:
-                        _apply_sm_mask(_ctrl)
-                        entry.captured_sm_range = (
-                            _ctrl._last_low, _ctrl._last_high)
                     output = self.runnable(*args, **kwargs)
                     # Join offloader's copy stream after forward to avoid
                     # unjoined stream error. The last layer's start_prefetch
