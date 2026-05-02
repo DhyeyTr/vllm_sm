@@ -53,9 +53,19 @@ def _read_sm_range(ctrl) -> "tuple[int, int]":
 
 
 def _apply_sm_mask(ctrl) -> "tuple[int, int]":
-    """Apply the current shm TPC range to the active CUDA stream. Returns (low, high)."""
+    """Apply the current shm TPC range to the active CUDA stream. Returns (low, high).
+
+    Skips the libsmctrl write when the range is unchanged to avoid a hardware
+    race: writing to the stream struct while kernels from the previous layer are
+    still executing can corrupt dispatch if the new mask disables those TPCs.
+    """
     low, high = _read_sm_range(ctrl)
-    ctrl.set_tpc_range(low, high)
+    if ctrl.changed(low, high):
+        logger.debug(
+            "_apply_sm_mask: range changed (%d,%d) → (%d,%d), writing stream mask",
+            ctrl._last_low, ctrl._last_high, low, high,
+        )
+        ctrl.set_tpc_range(low, high)
     return low, high
 
 
@@ -402,7 +412,11 @@ class CUDAGraphWrapper:
                 )
                 _apply_sm_mask(_ctrl)
                 return self.runnable(*args, **kwargs)
-            _ctrl.set_tpc_range(low, high)
+            # Only write to the stream struct if the range actually changed;
+            # repeated writes while the previous mini-graph is still in flight
+            # can corrupt dispatch when the mask disables active TPCs.
+            if _ctrl.changed(low, high):
+                _ctrl.set_tpc_range(low, high)
 
         entry.cudagraph.replay()
         return entry.output
