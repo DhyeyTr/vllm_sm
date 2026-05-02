@@ -3664,6 +3664,14 @@ class GPUModelRunner(
                 **model_kwargs,
             )
 
+        # _sm_stream context has now exited. Post-processing (logits, sampling)
+        # runs on the default stream. Insert a stream dependency so it does not
+        # read hidden_states before _sm_stream has finished writing them.
+        # Without this, restricted TPC runs (slower GPU) race against the default
+        # stream reaching hidden_states[logits_indices] before _sm_stream flushes.
+        if self._sm_stream is not None:
+            torch.cuda.current_stream().wait_stream(self._sm_stream)
+
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
                 # True when EAGLE 3 is used.
