@@ -3623,7 +3623,10 @@ class GPUModelRunner(
         # When spec decode is enabled, delay clearing connector metadata
         # until after draft model runs in sample_tokens.
         clear_kv_metadata = self.speculative_config is None
-        if self._sm_ctrl is not None and self._sm_reader is not None:
+        # SM partition: apply mask directly only in eager mode.
+        # In CUDA graph mode CUDAGraphWrapper handles mask + re-capture.
+        if (self._sm_ctrl is not None and self._sm_reader is not None
+                and cudagraph_mode == CUDAGraphMode.NONE):
             _sm_low, _sm_high = self._sm_reader.get_range()
             if self._sm_ctrl.changed(_sm_low, _sm_high):
                 self._sm_ctrl.set_tpc_range(_sm_low, _sm_high)

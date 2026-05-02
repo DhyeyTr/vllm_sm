@@ -55,7 +55,6 @@ def test_dynamic_sm_repartition() -> None:
 
     llm = LLM(
         model=MODEL,
-        enforce_eager=True,             # no CUDA graphs; mask takes effect each step
         gpu_memory_utilization=0.45,
         max_num_batched_tokens=16384,   # fit all 32×480 tokens in one prefill step
         enable_prefix_caching=False,    # prevent cache hits from hiding SM effect

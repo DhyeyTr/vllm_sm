@@ -153,6 +153,10 @@ class CUDAGraphEntry:
     # during capture, and check if they are the same during replay
     input_addresses: list[int] | None = None
 
+    # TPC range active when this graph was captured; used to detect whether
+    # the SM partition changed and a re-capture is needed.
+    captured_sm_range: "tuple[int, int] | None" = None
+
 
 @dataclasses.dataclass
 class CUDAGraphOptions:
@@ -308,6 +312,8 @@ class CUDAGraphWrapper:
                     _ctrl = _get_sm_ctrl()
                     if _ctrl is not None:
                         _apply_sm_mask(_ctrl)
+                        entry.captured_sm_range = (
+                            _ctrl._last_low, _ctrl._last_high)
                     output = self.runnable(*args, **kwargs)
                     # Join offloader's copy stream after forward to avoid
                     # unjoined stream error. The last layer's start_prefetch
@@ -353,12 +359,14 @@ class CUDAGraphWrapper:
         _ctrl = _get_sm_ctrl()
         if _ctrl is not None:
             low, high = _read_sm_range(_ctrl)
-            if _ctrl.changed(low, high):
+            if (entry.captured_sm_range is not None
+                    and entry.captured_sm_range != (low, high)):
                 # Mask is baked into QMDs at capture time, so a changed
                 # partition requires re-capture with the new mask.
+                # Compare against the per-entry captured range (not the global
+                # _ctrl._last_low/_last_high, which may have been updated by
+                # the eager prefill path and would mask the change).
                 self.concrete_cudagraph_entries.clear()
-                # Fall through: the cleared cache triggers capture on the
-                # next call, which will apply the updated mask.
                 _ctrl.set_tpc_range(low, high)
                 return self(*args, **kwargs)
             _ctrl.set_tpc_range(low, high)
