@@ -24,6 +24,13 @@ class SMPartitionControl:
 
     def __init__(self, name: str, total_tpcs: int = 42) -> None:
         self.total_tpcs = total_tpcs
+        # Unlink any stale segment from a prior crashed run before creating.
+        try:
+            _stale = SharedMemory(name=name, create=False, size=_SIZE)
+            _stale.close()
+            _stale.unlink()
+        except FileNotFoundError:
+            pass
         self._shm = SharedMemory(name=name, create=True, size=_SIZE)
         self._arr = np.ndarray((2,), dtype=_DTYPE, buffer=self._shm.buf)
         self._arr[:] = [0.0, 1.0]   # default: full GPU

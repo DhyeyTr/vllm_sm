@@ -572,9 +572,6 @@ class GPUModelRunner(
             # Dedicated non-default stream so libsmctrl_set_stream_mask has a valid handle
             self._sm_stream = torch.cuda.Stream()
             self._sm_ctrl.update_stream(self._sm_stream.cuda_stream)
-            # Event used to signal sample_tokens thread that execute_model's
-            # GPU ops (compute_logits etc.) are complete on its per-thread stream.
-            self._execute_model_ready_event = torch.cuda.Event()
             if _sm_dbg:
                 print(f"[GPUModelRunner pid={os.getpid()}] SM ctrl OK "
                       f"tpcs={self._sm_ctrl.total_tpcs} "
@@ -3735,13 +3732,6 @@ class GPUModelRunner(
                 assert broadcasted is not None
                 logits = broadcasted["logits"]
 
-        if self._sm_stream is not None:
-            # Record on stream_A (execute_model thread's per-thread stream) so
-            # the sample_tokens thread can wait before reading GPU tensors from
-            # execute_model_state.  The event captures compute_logits and all
-            # prior GPU ops enqueued on stream_A in this forward pass.
-            current_stream().record_event(self._execute_model_ready_event)
-
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
             logits,
@@ -3794,13 +3784,6 @@ class GPUModelRunner(
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
-
-        if self._sm_stream is not None:
-            # stream_B (this thread's per-thread stream) must wait for stream_A
-            # (execute_model thread) to finish compute_logits before _sample reads
-            # logits.  current_stream() creates stream_B lazily on first call so
-            # the wait_event and _sample dispatch both land on the same stream.
-            current_stream().wait_event(self._execute_model_ready_event)
 
         # Apply structured output bitmasks if present.
         if grammar_output is not None:
