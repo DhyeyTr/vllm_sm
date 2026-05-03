@@ -393,6 +393,7 @@ class EngineCore:
             self.scheduler.set_pause_state(PauseState.PAUSED_NEW)
 
         if has_inflight_batches or self.scheduler.has_unfinished_requests():
+            logger.debug("Waiting for in-flight requests to drain...")
             return False
 
         logger.info("In-flight requests drained; re-capturing CUDA graphs.")

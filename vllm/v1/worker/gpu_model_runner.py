@@ -607,6 +607,7 @@ class GPUModelRunner(
         self._sm_stream: "torch.cuda.Stream | None" = None
         self._sm_recapture_pending = False
         self._sm_recapture_in_progress = False
+        self._sm_last_range: "tuple[int, int] | None" = None
         if self._sm_ctrl is not None:
             _shm_name = os.environ.get("VLLM_SM_PARTITION_SHM", "")
             if _shm_name:
@@ -614,6 +615,11 @@ class GPUModelRunner(
             # Dedicated non-default stream so libsmctrl_set_stream_mask has a valid handle
             self._sm_stream = torch.cuda.Stream()
             self._sm_ctrl.update_stream(self._sm_stream.cuda_stream)
+            self._sm_last_range = (
+                self._sm_reader.get_range()
+                if self._sm_reader
+                else (0, self._sm_ctrl.total_tpcs)
+            )
             if _sm_dbg:
                 print(
                     f"[GPUModelRunner pid={os.getpid()}] SM ctrl OK "
@@ -3507,7 +3513,7 @@ class GPUModelRunner(
         # are prepared after all dummy runs complete.
         if self._sm_ctrl is not None and self._sm_reader is not None:
             _sm_low, _sm_high = self._sm_reader.get_range()
-            if self._sm_ctrl.changed(_sm_low, _sm_high):
+            if (_sm_low, _sm_high) != self._sm_last_range:
                 _default_stream = torch.cuda.current_stream()
                 _default_handle = f"0x{_default_stream.cuda_stream:x}"
                 _sm_handle = (
@@ -3535,6 +3541,7 @@ class GPUModelRunner(
                         _sm_high,
                     )
                 self._sm_recapture_pending = True
+                self._sm_last_range = (_sm_low, _sm_high)
 
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
