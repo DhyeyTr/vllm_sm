@@ -221,6 +221,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         async_output_copy_stream: torch.cuda.Stream,
         vocab_size: int,
         sm_forward_done_event: torch.cuda.Event | None = None,
+        prepare_inputs_event: torch.Event | None = None,
     ):
         self._model_runner_output = model_runner_output
         self._invalid_req_indices = invalid_req_indices
@@ -258,6 +259,8 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                 else None
             )
             self.async_copy_ready_event.record()
+            if prepare_inputs_event is not None:
+                prepare_inputs_event.record(async_output_copy_stream)
         logger.debug(
             "Async output copy enqueued: thread=%d async_stream=0x%x t=%.6f",
             threading.get_ident(),
@@ -350,6 +353,7 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
         finished_mask: list[bool],
         async_output_copy_stream: torch.cuda.Stream,
         sm_forward_done_event: torch.cuda.Event | None = None,
+        prepare_inputs_event: torch.Event | None = None,
     ):
         self._model_runner_output = model_runner_output
 
@@ -379,6 +383,8 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
                 finished_mask=finished_mask,
             )
             self.async_copy_ready_event.record()
+            if prepare_inputs_event is not None:
+                prepare_inputs_event.record(async_output_copy_stream)
         logger.debug(
             "Async pooler copy enqueued: thread=%d async_stream=0x%x t=%.6f",
             threading.get_ident(),
@@ -2873,6 +2879,7 @@ class GPUModelRunner(
                 finished_mask=finished_mask,
                 async_output_copy_stream=self.async_output_copy_stream,
                 sm_forward_done_event=self._sm_forward_done_event,
+                prepare_inputs_event=self.prepare_inputs_event,
             )
 
         model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
@@ -4068,6 +4075,7 @@ class GPUModelRunner(
                 async_output_copy_stream=self.async_output_copy_stream,
                 vocab_size=self.input_batch.vocab_size,
                 sm_forward_done_event=self._sm_forward_done_event,
+                prepare_inputs_event=self.prepare_inputs_event,
             )
         with record_function_or_nullcontext(
             "gpu_model_runner: set_async_sampled_token_ids"
