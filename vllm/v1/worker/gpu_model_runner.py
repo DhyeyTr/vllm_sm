@@ -235,6 +235,14 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
 
         # Initiate the copy on a separate stream, but do not synchronize it.
         default_stream = torch.cuda.current_stream()
+        logger.debug(
+            "Async output copy start: thread=%d default_stream=0x%x "
+            "async_stream=0x%x t=%.6f",
+            threading.get_ident(),
+            default_stream.cuda_stream,
+            async_output_copy_stream.cuda_stream,
+            time.monotonic(),
+        )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
 
@@ -247,6 +255,12 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                 else None
             )
             self.async_copy_ready_event.record()
+        logger.debug(
+            "Async output copy enqueued: thread=%d async_stream=0x%x t=%.6f",
+            threading.get_ident(),
+            async_output_copy_stream.cuda_stream,
+            time.monotonic(),
+        )
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -344,6 +358,14 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
 
         # Initiate the copy on a separate stream, but do not synchronize it.
         default_stream = torch.cuda.current_stream()
+        logger.debug(
+            "Async pooler copy start: thread=%d default_stream=0x%x "
+            "async_stream=0x%x t=%.6f",
+            threading.get_ident(),
+            default_stream.cuda_stream,
+            async_output_copy_stream.cuda_stream,
+            time.monotonic(),
+        )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
             self._model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
@@ -351,6 +373,12 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
                 finished_mask=finished_mask,
             )
             self.async_copy_ready_event.record()
+        logger.debug(
+            "Async pooler copy enqueued: thread=%d async_stream=0x%x t=%.6f",
+            threading.get_ident(),
+            async_output_copy_stream.cuda_stream,
+            time.monotonic(),
+        )
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -643,6 +671,13 @@ class GPUModelRunner(
         if self.use_async_scheduling:
             self.async_output_copy_stream = torch.cuda.Stream()
             self.prepare_inputs_event = torch.Event()
+            logger.debug(
+                "Async scheduling streams: async_output_copy_stream=0x%x "
+                "thread=%d t=%.6f",
+                self.async_output_copy_stream.cuda_stream,
+                threading.get_ident(),
+                time.monotonic(),
+            )
 
         # Cache the device properties.
         self._init_device_properties()
