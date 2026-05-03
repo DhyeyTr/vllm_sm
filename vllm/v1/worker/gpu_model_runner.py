@@ -3437,6 +3437,22 @@ class GPUModelRunner(
             )
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+
+        # Check SM partition change BEFORE preparing batch inputs.
+        # _recapture_cudagraphs_for_sm_change() calls _dummy_run() which
+        # shares the same persistent GPU buffers (seq_lens, query_start_loc,
+        # input_ids, etc.) as execute_model.  If re-capture runs AFTER
+        # synchronize_input_prep() has populated those buffers for the real
+        # batch, the dummy runs overwrite them and the subsequent forward pass
+        # reads corrupted attention metadata, causing FA to access KV cache
+        # out-of-bounds (cudaErrorIllegalAddress).  Calling re-capture here,
+        # before synchronize_input_prep(), guarantees the real batch's inputs
+        # are prepared after all dummy runs complete.
+        if self._sm_ctrl is not None and self._sm_reader is not None:
+            _sm_low, _sm_high = self._sm_reader.get_range()
+            if self._sm_ctrl.changed(_sm_low, _sm_high):
+                self._recapture_cudagraphs_for_sm_change()
+
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
             self.synchronize_input_prep(),
@@ -3628,15 +3644,6 @@ class GPUModelRunner(
         # When spec decode is enabled, delay clearing connector metadata
         # until after draft model runs in sample_tokens.
         clear_kv_metadata = self.speculative_config is None
-        if self._sm_ctrl is not None and self._sm_reader is not None:
-            _sm_low, _sm_high = self._sm_reader.get_range()
-            if self._sm_ctrl.changed(_sm_low, _sm_high):
-                # Always re-capture regardless of cudagraph_mode: a NONE-mode
-                # batch must not silently advance _last_low/_last_high without
-                # invalidating graph entries, or the next graph-mode batch skips
-                # re-capture and the safety-net eager fallback causes an
-                # input-address mismatch in nested PIECEWISE wrappers.
-                self._recapture_cudagraphs_for_sm_change()
         _sm_stream_ctx = (torch.cuda.stream(self._sm_stream)
                           if self._sm_stream is not None else nullcontext())
         with (
