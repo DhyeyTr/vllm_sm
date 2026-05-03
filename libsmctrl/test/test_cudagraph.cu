@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
     echo_sm<<<256, 12, 0, stream>>>(used_sm);
   }
   cudaStreamEndCapture(stream, &graph);
-  cudaGraphInstantiate(&instance, graph, NULL, NULL, 0);
+  cudaGraphInstantiate(&instance, graph, 0);
   cudaGraphLaunch(instance, s2);
   checkCuda(cudaDeviceSynchronize());
   
