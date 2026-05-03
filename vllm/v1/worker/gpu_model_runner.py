@@ -219,7 +219,6 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         logprobs_tensors: LogprobsTensors | None,
         invalid_req_indices: list[int],
         async_output_copy_stream: torch.cuda.Stream,
-        sm_stream: torch.cuda.Stream | None,
         vocab_size: int,
     ):
         self._model_runner_output = model_runner_output
@@ -238,8 +237,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         default_stream = torch.cuda.current_stream()
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
-            if sm_stream is not None:
-                async_output_copy_stream.wait_stream(sm_stream)
+
             self.sampled_token_ids_cpu = self._sampled_token_ids.to(
                 "cpu", non_blocking=True
             )
@@ -3467,6 +3465,7 @@ class GPUModelRunner(
             _sm_low, _sm_high = self._sm_reader.get_range()
             if self._sm_ctrl.changed(_sm_low, _sm_high):
                 self._recapture_cudagraphs_for_sm_change()
+                torch.cuda.synchronize()
 
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
@@ -3967,7 +3966,6 @@ class GPUModelRunner(
                 logprobs_tensors=sampler_output.logprobs_tensors,
                 invalid_req_indices=invalid_req_indices,
                 async_output_copy_stream=self.async_output_copy_stream,
-                sm_stream=self._sm_stream,
                 vocab_size=self.input_batch.vocab_size,
             )
         with record_function_or_nullcontext(
