@@ -404,11 +404,12 @@ class EngineCore:
         was executed.
         """
 
+        if self._maybe_handle_sm_recapture(has_inflight_batches=False):
+            return {}, False
+
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
-            return {}, False
-        if self._maybe_handle_sm_recapture(has_inflight_batches=False):
             return {}, False
         scheduler_output = self.scheduler.schedule()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
