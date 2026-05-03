@@ -18,7 +18,7 @@ from tests.utils import RemoteOpenAIServer
 from vllm.sm_partition.shm_control import SMPartitionControl
 
 SHM_NAME = "vllm_sm_test"
-MODEL = "facebook/opt-1.3b"
+MODEL = "meta-llama/Meta-Llama-3-8B"
 N_PROMPTS = 32
 
 # ~480 tokens: long enough to be compute-bound during prefill
@@ -44,10 +44,13 @@ def ctrl():
 @pytest.fixture(scope="module")
 def server(ctrl):
     args = [
-        "--gpu-memory-utilization", "0.45",
-        "--max-num-batched-tokens", "16384",
+        "--gpu-memory-utilization",
+        "0.9",
+        "--max-num-seqs",
+        "256",
         "--no-enable-prefix-caching",
-        "--dtype", "float16",
+        "--dtype",
+        "float16",
     ]
     with RemoteOpenAIServer(
         MODEL,
@@ -67,15 +70,17 @@ async def _run(client, n: int = N_PROMPTS) -> float:
     """Return wall-clock seconds for n concurrent completions requests."""
     prompts = [LONG_PROMPT + f" Request {i}." for i in range(n)]
     t0 = time.perf_counter()
-    await asyncio.gather(*[
-        client.completions.create(
-            model=MODEL,
-            prompt=p,
-            max_tokens=16,
-            temperature=0.0,
-        )
-        for p in prompts
-    ])
+    await asyncio.gather(
+        *[
+            client.completions.create(
+                model=MODEL,
+                prompt=p,
+                max_tokens=16,
+                temperature=0.0,
+            )
+            for p in prompts
+        ]
+    )
     return time.perf_counter() - t0
 
 
