@@ -1,35 +1,25 @@
 """Integration test: SM partitions change at runtime without restarting vLLM.
 
-Uses vllm.LLM offline API (not an HTTP server) so:
- - All prompts are fed to generate() at once — vLLM batches them in one or
-   a few prefill steps, making the workload compute-bound.
- - No HTTP / FastAPI overhead masking the GPU time.
- - No MPS daemon required.
-
-Why 32 long prompts?
-  Prefill at batch=32, seq≈480 has arithmetic intensity ~10,000 FLOPS/byte,
-  well above the A6000 roofline (~390). The workload is fully compute-bound,
-  so TPC restriction produces a clear ~4× latency increase.
+Uses the online OpenAI-compatible API (RemoteOpenAIServer) so tests can hit
+real HTTP endpoints. N concurrent completions requests are fired with
+asyncio.gather to keep the server compute-bound during prefill.
 
 Run:
-  python3 tests/sm_partition/test_dynamic_repartition.py
-  # or
   pytest tests/sm_partition/test_dynamic_repartition.py -s
 """
 
-import os
-import sys
+import asyncio
 import time
+
+import pytest
+import pytest_asyncio
+
+from tests.utils import RemoteOpenAIServer
+from vllm.sm_partition.shm_control import SMPartitionControl
 
 SHM_NAME = "vllm_sm_test"
 MODEL = "facebook/opt-1.3b"
 N_PROMPTS = 32
-
-# Must be set before importing vllm so worker processes inherit it
-os.environ.setdefault("VLLM_SM_PARTITION_SHM", SHM_NAME)
-
-from vllm import LLM, SamplingParams  # noqa: E402
-from vllm.sm_partition.shm_control import SMPartitionControl  # noqa: E402
 
 # ~480 tokens: long enough to be compute-bound during prefill
 _BASE = (
@@ -42,50 +32,72 @@ _BASE = (
 LONG_PROMPT = (_BASE * 8).strip()
 
 
-def _run(llm: LLM, params: SamplingParams, n: int = N_PROMPTS) -> float:
-    """Return wall-clock seconds for generate() over n compute-bound prompts."""
+@pytest.fixture(scope="module")
+def server():
+    args = [
+        "--gpu-memory-utilization", "0.45",
+        "--max-num-batched-tokens", "16384",
+        "--no-enable-prefix-caching",
+        "--dtype", "float16",
+    ]
+    with RemoteOpenAIServer(
+        MODEL,
+        args,
+        env_dict={"VLLM_SM_PARTITION_SHM": SHM_NAME},
+    ) as remote_server:
+        yield remote_server
+
+
+@pytest_asyncio.fixture
+async def client(server):
+    async with server.get_async_client() as async_client:
+        yield async_client
+
+
+async def _run(client, n: int = N_PROMPTS) -> float:
+    """Return wall-clock seconds for n concurrent completions requests."""
     prompts = [LONG_PROMPT + f" Request {i}." for i in range(n)]
     t0 = time.perf_counter()
-    llm.generate(prompts, params)
+    await asyncio.gather(*[
+        client.completions.create(
+            model=MODEL,
+            prompt=p,
+            max_tokens=16,
+            temperature=0.0,
+        )
+        for p in prompts
+    ])
     return time.perf_counter() - t0
 
 
-def test_dynamic_sm_repartition() -> None:
+@pytest.mark.asyncio
+async def test_dynamic_sm_repartition(client) -> None:
     ctrl = SMPartitionControl(SHM_NAME)
     ctrl.set_fraction(0.0, 1.0)
-
-    llm = LLM(
-        model=MODEL,
-        gpu_memory_utilization=0.45,
-        max_num_batched_tokens=16384,  # fit all 32×480 tokens in one prefill step
-        enable_prefix_caching=False,  # prevent cache hits from hiding SM effect
-        # enforce_eager=True,  # ensure prefill is not overlapped with decoding
-    )
-    params = SamplingParams(max_tokens=16, temperature=0.0)
 
     try:
         # ── Warmup ───────────────────────────────────────────────────────
         print("\nWarming up...")
-        _run(llm, params, n=4)
+        await _run(client, n=4)
 
         # ── Baseline: full GPU (42 TPCs) ──────────────────────────────────
         ctrl.set_fraction(0.0, 1.0)
         time.sleep(0.5)
-        t_full = _run(llm, params)
+        t_full = await _run(client)
         print(f"Full GPU  (100%): {t_full * 1000:.0f} ms for {N_PROMPTS} prompts")
 
         # ── Restrict to ~25% of TPCs (~10 TPCs) ──────────────────────────
         ctrl.set_fraction(0.0, 0.25)
         time.sleep(0.5)
-        _run(llm, params, n=4)  # flush in-flight work, warm new mask
-        t_quarter = _run(llm, params)
+        await _run(client, n=4)  # flush in-flight work, warm new mask
+        t_quarter = await _run(client)
         print(f"Quarter GPU (25%): {t_quarter * 1000:.0f} ms for {N_PROMPTS} prompts")
 
         # ── Restore to full GPU ───────────────────────────────────────────
         ctrl.set_fraction(0.0, 1.0)
         time.sleep(0.5)
-        _run(llm, params, n=4)
-        t_restore = _run(llm, params)
+        await _run(client, n=4)
+        t_restore = await _run(client)
         print(f"Restored  (100%): {t_restore * 1000:.0f} ms for {N_PROMPTS} prompts")
 
         assert t_quarter > t_full * 1.5, (
@@ -100,7 +112,3 @@ def test_dynamic_sm_repartition() -> None:
         print("\nPASS: dynamic SM repartitioning verified")
     finally:
         ctrl.close()
-
-
-if __name__ == "__main__":
-    test_dynamic_sm_repartition()
