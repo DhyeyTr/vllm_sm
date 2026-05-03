@@ -11,11 +11,11 @@ Run:
 import asyncio
 import time
 
+import httpx
 import pytest
 import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
-from vllm.sm_partition.shm_control import SMPartitionControl
 
 # Distinct shared memory namespaces for the two colocated models
 SHM_NAME_1 = "vllm_sm_test_llama"
@@ -38,25 +38,7 @@ LONG_PROMPT = (_BASE * 8).strip()
 
 
 @pytest.fixture(scope="module")
-def ctrl1():
-    """Control for Model 1 (Llama). Starts at 70% SM."""
-    c = SMPartitionControl(SHM_NAME_1)
-    c.set_fraction(0.0, 0.7)
-    yield c
-    c.close()
-
-
-@pytest.fixture(scope="module")
-def ctrl2():
-    """Control for Model 2 (OPT). Starts at 30% SM."""
-    c = SMPartitionControl(SHM_NAME_2)
-    c.set_fraction(0.7, 1.0)
-    yield c
-    c.close()
-
-
-@pytest.fixture(scope="module")
-def server1(ctrl1):
+def server1():
     """Server for Model 1: 70% memory, constrained by SHM_NAME_1."""
     args = [
         "--gpu-memory-utilization",
@@ -75,7 +57,7 @@ def server1(ctrl1):
 
 
 @pytest.fixture(scope="module")
-def server2(ctrl2):
+def server2():
     """Server for Model 2: 20% memory, constrained by SHM_NAME_2."""
     args = [
         "--gpu-memory-utilization",
@@ -123,10 +105,26 @@ async def _run(client, model: str, n: int = N_PROMPTS) -> float:
     return time.perf_counter() - t0
 
 
+async def _set_sm_fraction(server: RemoteOpenAIServer, low: float, high: float) -> None:
+    transport = httpx.AsyncHTTPTransport(uds=server.uds) if server.uds else None
+    async with httpx.AsyncClient(transport=transport, timeout=30.0) as http_client:
+        response = await http_client.post(
+            server.url_for("v1", "sm_partition"),
+            json={"low_fraction": low, "high_fraction": high},
+        )
+    response.raise_for_status()
+
+
 @pytest.mark.asyncio
-async def test_colocated_dynamic_sm_repartition(ctrl1, ctrl2, client1, client2) -> None:
+async def test_colocated_dynamic_sm_repartition(
+    server1, server2, client1, client2
+) -> None:
     # ── Warmup ───────────────────────────────────────────────────────
     print("\nWarming up both colocated models...")
+    await asyncio.gather(
+        _set_sm_fraction(server1, 0.0, 0.7),
+        _set_sm_fraction(server2, 0.7, 1.0),
+    )
     await asyncio.gather(_run(client1, MODEL_1, n=4), _run(client2, MODEL_2, n=4))
 
     # ── Baseline: Colocated at 70% / 30% ──────────────────────────────
@@ -153,7 +151,7 @@ async def test_colocated_dynamic_sm_repartition(ctrl1, ctrl2, client1, client2) 
     await asyncio.sleep(0.5)
 
     # Shrink Llama's partition on the fly
-    ctrl1.set_fraction(0.0, 0.5)
+    await _set_sm_fraction(server1, 0.0, 0.5)
     print(" -> Llama SM partition dynamically updated to 50%.")
 
     # Wait for the in-flight tasks to finish

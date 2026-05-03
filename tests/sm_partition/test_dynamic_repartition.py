@@ -11,11 +11,11 @@ Run:
 import asyncio
 import time
 
+import httpx
 import pytest
 import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
-from vllm.sm_partition.shm_control import SMPartitionControl
 
 SHM_NAME = "vllm_sm_test"
 MODEL = "meta-llama/Meta-Llama-3-8B"
@@ -33,16 +33,7 @@ LONG_PROMPT = (_BASE * 8).strip()
 
 
 @pytest.fixture(scope="module")
-def ctrl():
-    # Shared memory must exist before the server process opens it.
-    c = SMPartitionControl(SHM_NAME)
-    c.set_fraction(0.0, 1.0)
-    yield c
-    c.close()
-
-
-@pytest.fixture(scope="module")
-def server(ctrl):
+def server():
     args = [
         "--gpu-memory-utilization",
         "0.9",
@@ -83,27 +74,38 @@ async def _run(client, n: int = N_PROMPTS) -> float:
     return time.perf_counter() - t0
 
 
+async def _set_sm_fraction(server: RemoteOpenAIServer, low: float, high: float) -> None:
+    transport = httpx.AsyncHTTPTransport(uds=server.uds) if server.uds else None
+    async with httpx.AsyncClient(transport=transport, timeout=30.0) as http_client:
+        response = await http_client.post(
+            server.url_for("v1", "sm_partition"),
+            json={"low_fraction": low, "high_fraction": high},
+        )
+    response.raise_for_status()
+
+
 @pytest.mark.asyncio
-async def test_dynamic_sm_repartition(ctrl, client) -> None:
+async def test_dynamic_sm_repartition(server, client) -> None:
     # ── Warmup ───────────────────────────────────────────────────────
     print("\nWarming up...")
+    await _set_sm_fraction(server, 0.0, 1.0)
     await _run(client, n=4)
 
     # ── Baseline: full GPU (42 TPCs) ──────────────────────────────────
-    ctrl.set_fraction(0.0, 1.0)
+    await _set_sm_fraction(server, 0.0, 1.0)
     time.sleep(0.5)
     t_full = await _run(client)
     print(f"Full GPU  (100%): {t_full * 1000:.0f} ms for {N_PROMPTS} prompts")
 
     # ── Restrict to ~25% of TPCs (~10 TPCs) ──────────────────────────
-    ctrl.set_fraction(0.0, 0.25)
+    await _set_sm_fraction(server, 0.0, 0.25)
     time.sleep(0.5)
     await _run(client, n=4)  # flush in-flight work, warm new mask
     t_quarter = await _run(client)
     print(f"Quarter GPU (25%): {t_quarter * 1000:.0f} ms for {N_PROMPTS} prompts")
 
     # ── Restore to full GPU ───────────────────────────────────────────
-    ctrl.set_fraction(0.0, 1.0)
+    await _set_sm_fraction(server, 0.0, 1.0)
     time.sleep(0.5)
     await _run(client, n=4)
     t_restore = await _run(client)
