@@ -220,6 +220,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         invalid_req_indices: list[int],
         async_output_copy_stream: torch.cuda.Stream,
         vocab_size: int,
+        sm_forward_done_event: torch.cuda.Event | None = None,
     ):
         self._model_runner_output = model_runner_output
         self._invalid_req_indices = invalid_req_indices
@@ -261,6 +262,15 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
             async_output_copy_stream.cuda_stream,
             time.monotonic(),
         )
+        if sm_forward_done_event is not None:
+            async_done_event = torch.cuda.Event(enable_timing=True)
+            async_done_event.record(async_output_copy_stream)
+            async_done_event.synchronize()
+            elapsed_ms = sm_forward_done_event.elapsed_time(async_done_event)
+            logger.debug(
+                "Async output copy timing: sm_forward_done->async_done=%.3f ms",
+                elapsed_ms,
+            )
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -346,6 +356,7 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
         raw_pooler_output: PoolerOutput,
         finished_mask: list[bool],
         async_output_copy_stream: torch.cuda.Stream,
+        sm_forward_done_event: torch.cuda.Event | None = None,
     ):
         self._model_runner_output = model_runner_output
 
@@ -379,6 +390,15 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
             async_output_copy_stream.cuda_stream,
             time.monotonic(),
         )
+        if sm_forward_done_event is not None:
+            async_done_event = torch.cuda.Event(enable_timing=True)
+            async_done_event.record(async_output_copy_stream)
+            async_done_event.synchronize()
+            elapsed_ms = sm_forward_done_event.elapsed_time(async_done_event)
+            logger.debug(
+                "Async pooler copy timing: sm_forward_done->async_done=%.3f ms",
+                elapsed_ms,
+            )
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -581,6 +601,7 @@ class GPUModelRunner(
         # that are currently in the prefill phase.
         self.num_prompt_logprobs: dict[str, int] = {}
         self.comm_stream = torch.cuda.Stream()
+        self._sm_forward_done_event: torch.cuda.Event | None = None
 
         # SM partition (no-op unless VLLM_SM_PARTITION_SHM env var is set)
         import sys as _sys
@@ -2865,6 +2886,7 @@ class GPUModelRunner(
                 raw_pooler_output=raw_pooler_output,
                 finished_mask=finished_mask,
                 async_output_copy_stream=self.async_output_copy_stream,
+                sm_forward_done_event=self._sm_forward_done_event,
             )
 
         model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
@@ -3715,6 +3737,7 @@ class GPUModelRunner(
         # When spec decode is enabled, delay clearing connector metadata
         # until after draft model runs in sample_tokens.
         clear_kv_metadata = self.speculative_config is None
+        self._sm_forward_done_event = None
         _sm_stream_ctx = (
             torch.cuda.stream(self._sm_stream)
             if self._sm_stream is not None
@@ -3758,6 +3781,8 @@ class GPUModelRunner(
                 **model_kwargs,
             )
             if self._sm_stream is not None:
+                self._sm_forward_done_event = torch.cuda.Event(enable_timing=True)
+                self._sm_forward_done_event.record(self._sm_stream)
                 _sm_handle = f"0x{self._sm_stream.cuda_stream:x}"
                 _current_handle = f"0x{torch.cuda.current_stream().cuda_stream:x}"
                 logger.debug(
@@ -4056,6 +4081,7 @@ class GPUModelRunner(
                 invalid_req_indices=invalid_req_indices,
                 async_output_copy_stream=self.async_output_copy_stream,
                 vocab_size=self.input_batch.vocab_size,
+                sm_forward_done_event=self._sm_forward_done_event,
             )
         with record_function_or_nullcontext(
             "gpu_model_runner: set_async_sampled_token_ids"
