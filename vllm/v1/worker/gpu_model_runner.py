@@ -220,7 +220,6 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         invalid_req_indices: list[int],
         async_output_copy_stream: torch.cuda.Stream,
         vocab_size: int,
-        sm_forward_done_event: torch.cuda.Event | None = None,
         prepare_inputs_event: torch.Event | None = None,
     ):
         self._model_runner_output = model_runner_output
@@ -247,8 +246,6 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
-            # if sm_forward_done_event is not None:
-            #     async_output_copy_stream.wait_event(sm_forward_done_event)
 
             self.sampled_token_ids_cpu = self._sampled_token_ids.to(
                 "cpu", non_blocking=True
@@ -352,7 +349,6 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
         raw_pooler_output: PoolerOutput,
         finished_mask: list[bool],
         async_output_copy_stream: torch.cuda.Stream,
-        sm_forward_done_event: torch.cuda.Event | None = None,
         prepare_inputs_event: torch.Event | None = None,
     ):
         self._model_runner_output = model_runner_output
@@ -376,8 +372,6 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
         )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
-            # if sm_forward_done_event is not None:
-            #     async_output_copy_stream.wait_event(sm_forward_done_event)
             self._model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
                 raw_pooler_output=self._raw_pooler_output,
                 finished_mask=finished_mask,
@@ -593,7 +587,6 @@ class GPUModelRunner(
         # that are currently in the prefill phase.
         self.num_prompt_logprobs: dict[str, int] = {}
         self.comm_stream = torch.cuda.Stream()
-        self._sm_forward_done_event: torch.cuda.Event | None = None
 
         # SM partition (no-op unless VLLM_SM_PARTITION_SHM env var is set)
         import sys as _sys
@@ -2878,7 +2871,6 @@ class GPUModelRunner(
                 raw_pooler_output=raw_pooler_output,
                 finished_mask=finished_mask,
                 async_output_copy_stream=self.async_output_copy_stream,
-                sm_forward_done_event=self._sm_forward_done_event,
                 prepare_inputs_event=self.prepare_inputs_event,
             )
 
@@ -3730,7 +3722,6 @@ class GPUModelRunner(
         # When spec decode is enabled, delay clearing connector metadata
         # until after draft model runs in sample_tokens.
         clear_kv_metadata = self.speculative_config is None
-        self._sm_forward_done_event = None
         _sm_stream_ctx = (
             torch.cuda.stream(self._sm_stream)
             if self._sm_stream is not None
@@ -3773,21 +3764,6 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
-            if self._sm_stream is not None:
-                pass
-                # self._sm_forward_done_event = torch.cuda.Event(enable_timing=True)
-                # self._sm_forward_done_event.record(self._sm_stream)
-                # _sm_handle = f"0x{self._sm_stream.cuda_stream:x}"
-                # _current_handle = f"0x{torch.cuda.current_stream().cuda_stream:x}"
-                # logger.debug(
-                #     "Forward exit: cudagraph_mode=%s thread=%d current_stream=%s "
-                #     "sm_stream=%s t=%.6f",
-                #     cudagraph_mode,
-                #     threading.get_ident(),
-                #     _current_handle,
-                #     _sm_handle,
-                #     time.monotonic(),
-                # )
 
         # _sm_stream context has now exited. Post-processing (logits, sampling)
         # runs on the default stream. Insert a stream dependency so it does not
@@ -4075,7 +4051,6 @@ class GPUModelRunner(
                 invalid_req_indices=invalid_req_indices,
                 async_output_copy_stream=self.async_output_copy_stream,
                 vocab_size=self.input_batch.vocab_size,
-                sm_forward_done_event=self._sm_forward_done_event,
                 prepare_inputs_event=self.prepare_inputs_event,
             )
         with record_function_or_nullcontext(
