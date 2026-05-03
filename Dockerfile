@@ -25,6 +25,7 @@ COPY vllm/v1/worker/worker_base.py /tmp/worker_base.py
 COPY vllm/envs.py /tmp/envs.py
 
 RUN VLLM_DIR=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__))") && \
+    mkdir -p $VLLM_DIR/entrypoints/serve/sm_partition && \
     cp -r /tmp/sm_partition        $VLLM_DIR/sm_partition && \
     cp    /tmp/cuda_graph.py       $VLLM_DIR/compilation/cuda_graph.py && \
     cp    /tmp/api_server.py       $VLLM_DIR/entrypoints/openai/api_server.py && \
