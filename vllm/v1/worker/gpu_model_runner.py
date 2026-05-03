@@ -3465,7 +3465,6 @@ class GPUModelRunner(
             _sm_low, _sm_high = self._sm_reader.get_range()
             if self._sm_ctrl.changed(_sm_low, _sm_high):
                 self._recapture_cudagraphs_for_sm_change()
-                torch.cuda.synchronize()
 
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),

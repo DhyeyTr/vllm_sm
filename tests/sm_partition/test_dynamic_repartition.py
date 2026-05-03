@@ -16,18 +16,19 @@ Run:
   # or
   pytest tests/sm_partition/test_dynamic_repartition.py -s
 """
+
 import os
 import sys
 import time
 
-SHM_NAME  = "vllm_sm_test"
-MODEL     = "facebook/opt-1.3b"
+SHM_NAME = "vllm_sm_test"
+MODEL = "facebook/opt-1.3b"
 N_PROMPTS = 32
 
 # Must be set before importing vllm so worker processes inherit it
 os.environ.setdefault("VLLM_SM_PARTITION_SHM", SHM_NAME)
 
-from vllm import LLM, SamplingParams                          # noqa: E402
+from vllm import LLM, SamplingParams  # noqa: E402
 from vllm.sm_partition.shm_control import SMPartitionControl  # noqa: E402
 
 # ~480 tokens: long enough to be compute-bound during prefill
@@ -56,8 +57,9 @@ def test_dynamic_sm_repartition() -> None:
     llm = LLM(
         model=MODEL,
         gpu_memory_utilization=0.45,
-        max_num_batched_tokens=16384,   # fit all 32×480 tokens in one prefill step
-        enable_prefix_caching=False,    # prevent cache hits from hiding SM effect
+        max_num_batched_tokens=16384,  # fit all 32×480 tokens in one prefill step
+        enable_prefix_caching=False,  # prevent cache hits from hiding SM effect
+        enforce_eager=True,  # ensure prefill is not overlapped with decoding
     )
     params = SamplingParams(max_tokens=16, temperature=0.0)
 
@@ -75,7 +77,7 @@ def test_dynamic_sm_repartition() -> None:
         # ── Restrict to ~25% of TPCs (~10 TPCs) ──────────────────────────
         ctrl.set_fraction(0.0, 0.25)
         time.sleep(0.5)
-        _run(llm, params, n=4)   # flush in-flight work, warm new mask
+        _run(llm, params, n=4)  # flush in-flight work, warm new mask
         t_quarter = _run(llm, params)
         print(f"Quarter GPU (25%): {t_quarter * 1000:.0f} ms for {N_PROMPTS} prompts")
 
@@ -88,10 +90,12 @@ def test_dynamic_sm_repartition() -> None:
 
         assert t_quarter > t_full * 1.5, (
             f"Expected ≥50% higher time at 25% SM, got "
-            f"{t_quarter * 1000:.0f} ms vs {t_full * 1000:.0f} ms baseline")
+            f"{t_quarter * 1000:.0f} ms vs {t_full * 1000:.0f} ms baseline"
+        )
         assert t_restore < t_quarter * 0.75, (
             f"Expected time to recover (≤75% of restricted) after restore, got "
-            f"{t_restore * 1000:.0f} ms vs {t_quarter * 1000:.0f} ms")
+            f"{t_restore * 1000:.0f} ms vs {t_quarter * 1000:.0f} ms"
+        )
 
         print("\nPASS: dynamic SM repartitioning verified")
     finally:
