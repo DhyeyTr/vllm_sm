@@ -33,8 +33,10 @@ int main(int argc, char **argv) {
   int low = atoi(argv[1]);
   int high = atoi(argv[2]);
   libsmctrl_make_mask(&mask, low, high);
-  libsmctrl_set_stream_mask(s2, mask);
-  // libsmctrl_set_global_mask(mask);
+  // Mask must be applied to the CAPTURE stream before recording begins.
+  // CUDA bakes the stream's SM mask into graph node QMDs at capture time;
+  // it does NOT re-apply the launch stream's mask during replay.
+  libsmctrl_set_stream_mask(stream, mask);
 
   cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
   for (int i = 0; i < 5; ++i) {
@@ -42,6 +44,7 @@ int main(int argc, char **argv) {
   }
   cudaStreamEndCapture(stream, &graph);
   cudaGraphInstantiate(&instance, graph, 0);
+  // Launch on s2 (different from capture stream) to confirm mask is baked in.
   cudaGraphLaunch(instance, s2);
   checkCuda(cudaDeviceSynchronize());
   
