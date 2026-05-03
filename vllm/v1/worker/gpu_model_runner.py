@@ -246,6 +246,8 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
+            if sm_forward_done_event is not None:
+                async_output_copy_stream.wait_event(sm_forward_done_event)
 
             self.sampled_token_ids_cpu = self._sampled_token_ids.to(
                 "cpu", non_blocking=True
@@ -262,15 +264,6 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
             async_output_copy_stream.cuda_stream,
             time.monotonic(),
         )
-        if sm_forward_done_event is not None:
-            async_done_event = torch.cuda.Event(enable_timing=True)
-            async_done_event.record(async_output_copy_stream)
-            async_done_event.synchronize()
-            elapsed_ms = sm_forward_done_event.elapsed_time(async_done_event)
-            logger.debug(
-                "Async output copy timing: sm_forward_done->async_done=%.3f ms",
-                elapsed_ms,
-            )
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -379,6 +372,8 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
         )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
+            if sm_forward_done_event is not None:
+                async_output_copy_stream.wait_event(sm_forward_done_event)
             self._model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
                 raw_pooler_output=self._raw_pooler_output,
                 finished_mask=finished_mask,
@@ -390,15 +385,6 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
             async_output_copy_stream.cuda_stream,
             time.monotonic(),
         )
-        if sm_forward_done_event is not None:
-            async_done_event = torch.cuda.Event(enable_timing=True)
-            async_done_event.record(async_output_copy_stream)
-            async_done_event.synchronize()
-            elapsed_ms = sm_forward_done_event.elapsed_time(async_done_event)
-            logger.debug(
-                "Async pooler copy timing: sm_forward_done->async_done=%.3f ms",
-                elapsed_ms,
-            )
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
