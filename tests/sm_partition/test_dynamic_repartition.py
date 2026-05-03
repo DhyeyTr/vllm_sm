@@ -59,7 +59,7 @@ def test_dynamic_sm_repartition() -> None:
         gpu_memory_utilization=0.45,
         max_num_batched_tokens=16384,  # fit all 32×480 tokens in one prefill step
         enable_prefix_caching=False,  # prevent cache hits from hiding SM effect
-        enforce_eager=True,  # ensure prefill is not overlapped with decoding
+        # enforce_eager=True,  # ensure prefill is not overlapped with decoding
     )
     params = SamplingParams(max_tokens=16, temperature=0.0)
 
