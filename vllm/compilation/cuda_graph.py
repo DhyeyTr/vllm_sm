@@ -34,20 +34,25 @@ _all_wrappers: "list[_weakref.ref[CUDAGraphWrapper]]" = []
 
 
 def clear_all_graph_entries() -> None:
-    """Clear every CUDAGraphWrapper's entry cache to force full re-capture."""
+    """Clear every CUDAGraphWrapper's entry cache and rotate to a fresh graph pool.
+
+    Rotating the pool is required for recapture correctness. When old CUDAGraph
+    objects are destroyed (use_count → 0 for their pool blocks), those "dead"
+    blocks remain in PyTorch's pool tracking structures. If the same pool handle
+    is reused for new captures, capture_begin iterates over the pool and asserts
+    use_count > 0 for every block — failing on the stale zero-count blocks.
+    Giving all wrappers a new pool handle means new captures go into a clean,
+    empty pool while old graphs hold the old handle until they are GC'd.
+    """
+    new_pool = torch.cuda.graph_pool_handle()
     for ref in list(_all_wrappers):
         wrapper = ref()
         if wrapper is not None:
             for entry in wrapper.concrete_cudagraph_entries.values():
-                # Explicitly release the CUDAGraph object before removing the
-                # entry from the dict. If the entry is part of a reference cycle
-                # (e.g. from the AOT-compiled closure for models using
-                # shape_invariants), dict.clear() alone may not immediately call
-                # cudaGraphDestroy. Setting cudagraph=None here forces the
-                # destructor to run while the entry is still reachable, ensuring
-                # pool block use-counts reach 0 before the next capture_begin.
-                entry.cudagraph = None
+                entry.cudagraph = None  # free old CUDAGraph objects promptly
             wrapper.concrete_cudagraph_entries.clear()
+            if wrapper.graph_pool is not None:
+                wrapper.graph_pool = new_pool
 
 
 def _read_sm_range(ctrl) -> "tuple[int, int]":
