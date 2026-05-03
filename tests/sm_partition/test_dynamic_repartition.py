@@ -48,7 +48,6 @@ def server(ctrl):
         "0.9",
         "--max-num-seqs",
         "256",
-        "--no-enable-prefix-caching",
         "--dtype",
         "float16",
     ]
