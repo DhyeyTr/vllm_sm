@@ -33,7 +33,16 @@ LONG_PROMPT = (_BASE * 8).strip()
 
 
 @pytest.fixture(scope="module")
-def server():
+def ctrl():
+    # Shared memory must exist before the server process opens it.
+    c = SMPartitionControl(SHM_NAME)
+    c.set_fraction(0.0, 1.0)
+    yield c
+    c.close()
+
+
+@pytest.fixture(scope="module")
+def server(ctrl):
     args = [
         "--gpu-memory-utilization", "0.45",
         "--max-num-batched-tokens", "16384",
@@ -71,44 +80,38 @@ async def _run(client, n: int = N_PROMPTS) -> float:
 
 
 @pytest.mark.asyncio
-async def test_dynamic_sm_repartition(client) -> None:
-    ctrl = SMPartitionControl(SHM_NAME)
+async def test_dynamic_sm_repartition(ctrl, client) -> None:
+    # ── Warmup ───────────────────────────────────────────────────────
+    print("\nWarming up...")
+    await _run(client, n=4)
+
+    # ── Baseline: full GPU (42 TPCs) ──────────────────────────────────
     ctrl.set_fraction(0.0, 1.0)
+    time.sleep(0.5)
+    t_full = await _run(client)
+    print(f"Full GPU  (100%): {t_full * 1000:.0f} ms for {N_PROMPTS} prompts")
 
-    try:
-        # ── Warmup ───────────────────────────────────────────────────────
-        print("\nWarming up...")
-        await _run(client, n=4)
+    # ── Restrict to ~25% of TPCs (~10 TPCs) ──────────────────────────
+    ctrl.set_fraction(0.0, 0.25)
+    time.sleep(0.5)
+    await _run(client, n=4)  # flush in-flight work, warm new mask
+    t_quarter = await _run(client)
+    print(f"Quarter GPU (25%): {t_quarter * 1000:.0f} ms for {N_PROMPTS} prompts")
 
-        # ── Baseline: full GPU (42 TPCs) ──────────────────────────────────
-        ctrl.set_fraction(0.0, 1.0)
-        time.sleep(0.5)
-        t_full = await _run(client)
-        print(f"Full GPU  (100%): {t_full * 1000:.0f} ms for {N_PROMPTS} prompts")
+    # ── Restore to full GPU ───────────────────────────────────────────
+    ctrl.set_fraction(0.0, 1.0)
+    time.sleep(0.5)
+    await _run(client, n=4)
+    t_restore = await _run(client)
+    print(f"Restored  (100%): {t_restore * 1000:.0f} ms for {N_PROMPTS} prompts")
 
-        # ── Restrict to ~25% of TPCs (~10 TPCs) ──────────────────────────
-        ctrl.set_fraction(0.0, 0.25)
-        time.sleep(0.5)
-        await _run(client, n=4)  # flush in-flight work, warm new mask
-        t_quarter = await _run(client)
-        print(f"Quarter GPU (25%): {t_quarter * 1000:.0f} ms for {N_PROMPTS} prompts")
+    assert t_quarter > t_full * 1.5, (
+        f"Expected ≥50% higher time at 25% SM, got "
+        f"{t_quarter * 1000:.0f} ms vs {t_full * 1000:.0f} ms baseline"
+    )
+    assert t_restore < t_quarter * 0.75, (
+        f"Expected time to recover (≤75% of restricted) after restore, got "
+        f"{t_restore * 1000:.0f} ms vs {t_quarter * 1000:.0f} ms"
+    )
 
-        # ── Restore to full GPU ───────────────────────────────────────────
-        ctrl.set_fraction(0.0, 1.0)
-        time.sleep(0.5)
-        await _run(client, n=4)
-        t_restore = await _run(client)
-        print(f"Restored  (100%): {t_restore * 1000:.0f} ms for {N_PROMPTS} prompts")
-
-        assert t_quarter > t_full * 1.5, (
-            f"Expected ≥50% higher time at 25% SM, got "
-            f"{t_quarter * 1000:.0f} ms vs {t_full * 1000:.0f} ms baseline"
-        )
-        assert t_restore < t_quarter * 0.75, (
-            f"Expected time to recover (≤75% of restricted) after restore, got "
-            f"{t_restore * 1000:.0f} ms vs {t_quarter * 1000:.0f} ms"
-        )
-
-        print("\nPASS: dynamic SM repartitioning verified")
-    finally:
-        ctrl.close()
+    print("\nPASS: dynamic SM repartitioning verified")
