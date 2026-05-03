@@ -38,6 +38,15 @@ def clear_all_graph_entries() -> None:
     for ref in list(_all_wrappers):
         wrapper = ref()
         if wrapper is not None:
+            for entry in wrapper.concrete_cudagraph_entries.values():
+                # Explicitly release the CUDAGraph object before removing the
+                # entry from the dict. If the entry is part of a reference cycle
+                # (e.g. from the AOT-compiled closure for models using
+                # shape_invariants), dict.clear() alone may not immediately call
+                # cudaGraphDestroy. Setting cudagraph=None here forces the
+                # destructor to run while the entry is still reachable, ensuring
+                # pool block use-counts reach 0 before the next capture_begin.
+                entry.cudagraph = None
             wrapper.concrete_cudagraph_entries.clear()
 
 
