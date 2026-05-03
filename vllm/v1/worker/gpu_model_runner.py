@@ -219,6 +219,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         logprobs_tensors: LogprobsTensors | None,
         invalid_req_indices: list[int],
         async_output_copy_stream: torch.cuda.Stream,
+        sm_stream: torch.cuda.Stream | None,
         vocab_size: int,
     ):
         self._model_runner_output = model_runner_output
@@ -237,6 +238,8 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         default_stream = torch.cuda.current_stream()
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
+            if sm_stream is not None:
+                async_output_copy_stream.wait_stream(sm_stream)
             self.sampled_token_ids_cpu = self._sampled_token_ids.to(
                 "cpu", non_blocking=True
             )
@@ -555,13 +558,18 @@ class GPUModelRunner(
 
         # SM partition (no-op unless VLLM_SM_PARTITION_SHM env var is set)
         import sys as _sys
+
         _sm_dbg = bool(os.environ.get("VLLM_SM_DEBUG"))
         from vllm.sm_partition.controller import get_controller as _get_sm_ctrl
         from vllm.sm_partition.shm_control import SMPartitionReader as _SMReader
+
         _sm_env = os.environ.get("VLLM_SM_PARTITION_SHM", "")
         if _sm_dbg:
-            print(f"[GPUModelRunner pid={os.getpid()}] "
-                  f"VLLM_SM_PARTITION_SHM={_sm_env!r}", file=_sys.stderr, flush=True)
+            print(
+                f"[GPUModelRunner pid={os.getpid()}] VLLM_SM_PARTITION_SHM={_sm_env!r}",
+                file=_sys.stderr,
+                flush=True,
+            )
         self._sm_ctrl = _get_sm_ctrl()
         self._sm_reader: "_SMReader | None" = None
         self._sm_stream: "torch.cuda.Stream | None" = None
@@ -573,14 +581,21 @@ class GPUModelRunner(
             self._sm_stream = torch.cuda.Stream()
             self._sm_ctrl.update_stream(self._sm_stream.cuda_stream)
             if _sm_dbg:
-                print(f"[GPUModelRunner pid={os.getpid()}] SM ctrl OK "
-                      f"tpcs={self._sm_ctrl.total_tpcs} "
-                      f"stream=0x{self._sm_stream.cuda_stream:x} "
-                      f"reader={'OK' if self._sm_reader else 'NONE'}",
-                      file=_sys.stderr, flush=True)
+                print(
+                    f"[GPUModelRunner pid={os.getpid()}] SM ctrl OK "
+                    f"tpcs={self._sm_ctrl.total_tpcs} "
+                    f"stream=0x{self._sm_stream.cuda_stream:x} "
+                    f"reader={'OK' if self._sm_reader else 'NONE'}",
+                    file=_sys.stderr,
+                    flush=True,
+                )
         elif _sm_dbg:
-            print(f"[GPUModelRunner pid={os.getpid()}] "
-                  f"SM ctrl is None — masking disabled", file=_sys.stderr, flush=True)
+            print(
+                f"[GPUModelRunner pid={os.getpid()}] "
+                f"SM ctrl is None — masking disabled",
+                file=_sys.stderr,
+                flush=True,
+            )
 
         # Input Batch
         # NOTE(Chen): Ideally, we should initialize the input batch inside
@@ -3644,8 +3659,11 @@ class GPUModelRunner(
         # When spec decode is enabled, delay clearing connector metadata
         # until after draft model runs in sample_tokens.
         clear_kv_metadata = self.speculative_config is None
-        _sm_stream_ctx = (torch.cuda.stream(self._sm_stream)
-                          if self._sm_stream is not None else nullcontext())
+        _sm_stream_ctx = (
+            torch.cuda.stream(self._sm_stream)
+            if self._sm_stream is not None
+            else nullcontext()
+        )
         with (
             _sm_stream_ctx,
             set_forward_context(
@@ -3949,6 +3967,7 @@ class GPUModelRunner(
                 logprobs_tensors=sampler_output.logprobs_tensors,
                 invalid_req_indices=invalid_req_indices,
                 async_output_copy_stream=self.async_output_copy_stream,
+                sm_stream=self._sm_stream,
                 vocab_size=self.input_batch.vocab_size,
             )
         with record_function_or_nullcontext(
@@ -5449,7 +5468,8 @@ class GPUModelRunner(
         logger.info(
             "SM partition changed to (%d, %d); re-capturing CUDA graphs "
             "(this will take a few seconds).",
-            low, high,
+            low,
+            high,
         )
 
         clear_all_graph_entries()
@@ -5471,7 +5491,8 @@ class GPUModelRunner(
                 for runtime_mode, batch_descs in capture_descs:
                     logger.debug(
                         "Re-capture group: mode=%s n_descs=%d",
-                        runtime_mode.name, len(batch_descs),
+                        runtime_mode.name,
+                        len(batch_descs),
                     )
                     self._capture_cudagraphs(
                         batch_descriptors=batch_descs,
@@ -5479,7 +5500,8 @@ class GPUModelRunner(
                         skip_warmup=True,
                     )
                     logger.debug(
-                        "Re-capture group done: mode=%s", runtime_mode.name,
+                        "Re-capture group done: mode=%s",
+                        runtime_mode.name,
                     )
                 logger.debug("Re-capture: all groups done, synchronizing...")
                 torch.cuda.synchronize()
@@ -5545,13 +5567,11 @@ class GPUModelRunner(
             )
 
             num_warmups = (
-                0 if skip_warmup
-                else self.compilation_config.cudagraph_num_of_warmups
+                0 if skip_warmup else self.compilation_config.cudagraph_num_of_warmups
             )
             if skip_warmup:
                 logger.debug(
-                    "skip_warmup=True: skipping %d warmup(s) for "
-                    "(%s, ntok=%d)",
+                    "skip_warmup=True: skipping %d warmup(s) for (%s, ntok=%d)",
                     self.compilation_config.cudagraph_num_of_warmups,
                     cudagraph_runtime_mode.name,
                     num_tokens,
@@ -5573,7 +5593,9 @@ class GPUModelRunner(
             # Capture run
             logger.debug(
                 "Starting graph capture: mode=%s ntok=%d microbatch=%s",
-                cudagraph_runtime_mode.name, num_tokens, allow_microbatching,
+                cudagraph_runtime_mode.name,
+                num_tokens,
+                allow_microbatching,
             )
             dummy_run(
                 num_tokens,
@@ -5584,7 +5606,8 @@ class GPUModelRunner(
             )
             logger.debug(
                 "Graph capture done: mode=%s ntok=%d",
-                cudagraph_runtime_mode.name, num_tokens,
+                cudagraph_runtime_mode.name,
+                num_tokens,
             )
         self.maybe_remove_all_loras(self.lora_config)
 
