@@ -247,8 +247,8 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
-            if sm_forward_done_event is not None:
-                async_output_copy_stream.wait_event(sm_forward_done_event)
+            # if sm_forward_done_event is not None:
+            #     async_output_copy_stream.wait_event(sm_forward_done_event)
 
             self.sampled_token_ids_cpu = self._sampled_token_ids.to(
                 "cpu", non_blocking=True
@@ -376,8 +376,8 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
         )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
-            if sm_forward_done_event is not None:
-                async_output_copy_stream.wait_event(sm_forward_done_event)
+            # if sm_forward_done_event is not None:
+            #     async_output_copy_stream.wait_event(sm_forward_done_event)
             self._model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
                 raw_pooler_output=self._raw_pooler_output,
                 finished_mask=finished_mask,
@@ -3774,19 +3774,20 @@ class GPUModelRunner(
                 **model_kwargs,
             )
             if self._sm_stream is not None:
-                self._sm_forward_done_event = torch.cuda.Event(enable_timing=True)
-                self._sm_forward_done_event.record(self._sm_stream)
-                _sm_handle = f"0x{self._sm_stream.cuda_stream:x}"
-                _current_handle = f"0x{torch.cuda.current_stream().cuda_stream:x}"
-                logger.debug(
-                    "Forward exit: cudagraph_mode=%s thread=%d current_stream=%s "
-                    "sm_stream=%s t=%.6f",
-                    cudagraph_mode,
-                    threading.get_ident(),
-                    _current_handle,
-                    _sm_handle,
-                    time.monotonic(),
-                )
+                pass
+                # self._sm_forward_done_event = torch.cuda.Event(enable_timing=True)
+                # self._sm_forward_done_event.record(self._sm_stream)
+                # _sm_handle = f"0x{self._sm_stream.cuda_stream:x}"
+                # _current_handle = f"0x{torch.cuda.current_stream().cuda_stream:x}"
+                # logger.debug(
+                #     "Forward exit: cudagraph_mode=%s thread=%d current_stream=%s "
+                #     "sm_stream=%s t=%.6f",
+                #     cudagraph_mode,
+                #     threading.get_ident(),
+                #     _current_handle,
+                #     _sm_handle,
+                #     time.monotonic(),
+                # )
 
         # _sm_stream context has now exited. Post-processing (logits, sampling)
         # runs on the default stream. Insert a stream dependency so it does not
