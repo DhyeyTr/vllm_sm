@@ -19,10 +19,10 @@ from tests.utils import RemoteOpenAIServer
 
 # Distinct shared memory namespaces for the two colocated models
 SHM_NAME_1 = "vllm_sm_test_llama"
-SHM_NAME_2 = "vllm_sm_test_opt"
+SHM_NAME_2 = "vllm_sm_test_e5"
 
 MODEL_1 = "meta-llama/Meta-Llama-3-8B"
-MODEL_2 = "facebook/opt-125m"  # Smaller model to fit the 0.2 memory footprint
+MODEL_2 = "intfloat/e5-base-v2"  # Embedding model
 
 N_PROMPTS = 32
 
@@ -88,20 +88,31 @@ async def client2(server2):
 
 
 async def _run(client, model: str, n: int = N_PROMPTS) -> float:
-    """Return wall-clock seconds for n concurrent completions requests."""
+    """Return wall-clock seconds for n concurrent completion/embedding requests."""
     prompts = [LONG_PROMPT + f" Request {i}." for i in range(n)]
     t0 = time.perf_counter()
-    await asyncio.gather(
-        *[
-            client.completions.create(
-                model=model,
-                prompt=p,
-                max_tokens=16,
-                temperature=0.0,
-            )
-            for p in prompts
-        ]
-    )
+    if model == MODEL_1:
+        await asyncio.gather(
+            *[
+                client.completions.create(
+                    model=model,
+                    prompt=p,
+                    max_tokens=16,
+                    temperature=0.0,
+                )
+                for p in prompts
+            ]
+        )
+    else:
+        await asyncio.gather(
+            *[
+                client.embeddings.create(
+                    model=model,
+                    input=p,
+                )
+                for p in prompts
+            ]
+        )
     return time.perf_counter() - t0
 
 
@@ -128,7 +139,7 @@ async def test_colocated_dynamic_sm_repartition(
     await asyncio.gather(_run(client1, MODEL_1, n=4), _run(client2, MODEL_2, n=4))
 
     # ── Baseline: Colocated at 70% / 30% ──────────────────────────────
-    print("\nRunning baseline: Llama (70% SM) + OPT (30% SM)...")
+    print("\nRunning baseline: Llama (70% SM) + E5 (30% SM)...")
 
     # We await both models processing batches concurrently
     t_llama_70, t_opt_30 = await asyncio.gather(
@@ -136,7 +147,7 @@ async def test_colocated_dynamic_sm_repartition(
     )
 
     print(f"Llama (70% SM): {t_llama_70 * 1000:.0f} ms for {N_PROMPTS} prompts")
-    print(f"OPT   (30% SM): {t_opt_30 * 1000:.0f} ms for {N_PROMPTS} prompts")
+    print(f"E5    (30% SM): {t_opt_30 * 1000:.0f} ms for {N_PROMPTS} prompts")
 
     # ── Dynamic Update During Inference ───────────────────────────────
     print(
@@ -160,7 +171,7 @@ async def test_colocated_dynamic_sm_repartition(
         f"Llama (Dynamic 70%->50%): {t_llama_dyn * 1000:.0f} ms for {N_PROMPTS * 2} prompts"
     )
     print(
-        f"OPT   (Static 30%):       {t_opt_dyn * 1000:.0f} ms for {N_PROMPTS * 2} prompts"
+        f"E5    (Static 30%):       {t_opt_dyn * 1000:.0f} ms for {N_PROMPTS * 2} prompts"
     )
 
     # ── Verify New Static Baseline ────────────────────────────────────
