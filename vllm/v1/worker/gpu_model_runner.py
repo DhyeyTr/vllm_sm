@@ -605,6 +605,8 @@ class GPUModelRunner(
         self._sm_ctrl = _get_sm_ctrl()
         self._sm_reader: "_SMReader | None" = None
         self._sm_stream: "torch.cuda.Stream | None" = None
+        self._sm_recapture_pending = False
+        self._sm_recapture_in_progress = False
         if self._sm_ctrl is not None:
             _shm_name = os.environ.get("VLLM_SM_PARTITION_SHM", "")
             if _shm_name:
@@ -3525,11 +3527,14 @@ class GPUModelRunner(
                     _sm_handle,
                     time.monotonic(),
                 )
-                self._recapture_cudagraphs_for_sm_change()
-                logger.debug(
-                    "SM re-capture returned; proceeding to input prep t=%.6f",
-                    time.monotonic(),
-                )
+                if not self._sm_recapture_pending:
+                    logger.info(
+                        "SM partition changed to (%d, %d); deferring CUDA "
+                        "graph re-capture until in-flight requests drain.",
+                        _sm_low,
+                        _sm_high,
+                    )
+                self._sm_recapture_pending = True
 
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
@@ -5528,6 +5533,26 @@ class GPUModelRunner(
             scope="local",
         )
         return cuda_graph_size
+
+    def sm_recapture_pending(self) -> bool:
+        return self._sm_recapture_pending
+
+    def perform_sm_recapture_if_pending(self) -> bool:
+        if not self._sm_recapture_pending:
+            return False
+        if self._sm_recapture_in_progress:
+            return False
+        if self._sm_ctrl is None or self._sm_reader is None:
+            self._sm_recapture_pending = False
+            return False
+
+        self._sm_recapture_in_progress = True
+        try:
+            self._sm_recapture_pending = False
+            self._recapture_cudagraphs_for_sm_change()
+            return True
+        finally:
+            self._sm_recapture_in_progress = False
 
     def _recapture_cudagraphs_for_sm_change(self) -> None:
         """Re-capture all CUDA graphs after an SM partition change.

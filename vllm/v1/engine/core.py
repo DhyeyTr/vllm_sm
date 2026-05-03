@@ -376,6 +376,27 @@ class EngineCore:
         )
         self._iteration_index += 1
 
+    def _maybe_handle_sm_recapture(self, *, has_inflight_batches: bool) -> bool:
+        pending_list = self.model_executor.collective_rpc("sm_recapture_pending")
+        if not any(pending_list):
+            return False
+
+        if self.scheduler.pause_state == PauseState.UNPAUSED:
+            logger.info(
+                "Pausing scheduling to drain in-flight requests before SM "
+                "CUDA graph re-capture."
+            )
+            self.scheduler.set_pause_state(PauseState.PAUSED_NEW)
+
+        if has_inflight_batches or self.scheduler.has_unfinished_requests():
+            return False
+
+        logger.info("In-flight requests drained; re-capturing CUDA graphs.")
+        self.model_executor.collective_rpc("perform_sm_recapture_if_pending")
+        self.scheduler.set_pause_state(PauseState.UNPAUSED)
+        logger.info("CUDA graph re-capture complete; scheduling resumed.")
+        return True
+
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
 
@@ -386,6 +407,8 @@ class EngineCore:
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
+            return {}, False
+        if self._maybe_handle_sm_recapture(has_inflight_batches=False):
             return {}, False
         scheduler_output = self.scheduler.schedule()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
@@ -436,6 +459,9 @@ class EngineCore:
 
         batch_queue = self.batch_queue
         assert batch_queue is not None
+
+        if self._maybe_handle_sm_recapture(has_inflight_batches=bool(batch_queue)):
+            return None, False
 
         # Try to schedule a new batch if the batch queue is not full, but
         # the scheduler may return an empty batch if all requests are scheduled.
@@ -1197,8 +1223,9 @@ class EngineCoreProc(EngineCore):
             client_idx, call_id, method_name, args = request
             output = UtilityOutput(call_id)
             # Lazily look-up utility method so that failure will be handled/returned.
-            get_result = lambda: (method := getattr(self, method_name)) and method(
-                *self._convert_msgspec_args(method, args)
+            get_result = lambda: (
+                (method := getattr(self, method_name))
+                and method(*self._convert_msgspec_args(method, args))
             )
             enqueue_output = lambda out: self.output_queue.put_nowait(
                 (client_idx, EngineCoreOutputs(utility_output=out))

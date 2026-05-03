@@ -11,7 +11,6 @@ from typing import Any
 from unittest.mock import patch
 
 import torch
-import gc
 
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
@@ -432,12 +431,6 @@ class CUDAGraphWrapper:
                     (low, high),
                 )
                 _apply_sm_mask(_ctrl)
-
-                # We can clear the cached graph here
-
-                clear_all_graph_entries()
-                gc.collect()  # This shouldn't happen often so it won't slow down
-                # inference
 
                 return self.runnable(*args, **kwargs)
             # Only write to the stream struct if the range actually changed;
