@@ -219,6 +219,8 @@ class EngineCore:
 
         self._idle_state_callbacks: list[Callable] = []
 
+        self._sm_recapture_ongoing = False
+
         # Mark the startup heap as static so that it's ignored by GC.
         # Reduces pause times of oldest generation collections.
         freeze_gc_heap()
@@ -379,8 +381,10 @@ class EngineCore:
     def _maybe_handle_sm_recapture(self, *, has_inflight_batches: bool) -> bool:
         pending_list = self.model_executor.collective_rpc("sm_recapture_pending")
         if not any(pending_list):
+            self._sm_recapture_ongoing = False
             return False
 
+        self._sm_recapture_ongoing = True
         if self.scheduler.pause_state == PauseState.UNPAUSED:
             logger.info(
                 "Pausing scheduling to drain in-flight requests before SM "
@@ -394,6 +398,7 @@ class EngineCore:
         logger.info("In-flight requests drained; re-capturing CUDA graphs.")
         self.model_executor.collective_rpc("perform_sm_recapture_if_pending")
         self.scheduler.set_pause_state(PauseState.UNPAUSED)
+        self._sm_recapture_ongoing = False
         logger.info("CUDA graph re-capture complete; scheduling resumed.")
         return True
 
@@ -1142,6 +1147,7 @@ class EngineCoreProc(EngineCore):
             self.engines_running
             or self.scheduler.has_requests()
             or bool(self.batch_queue)
+            or self._sm_recapture_ongoing
         )
 
     def run_busy_loop(self):
