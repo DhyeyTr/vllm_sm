@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import patch
 
 import torch
+import gc
 
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
@@ -77,7 +78,10 @@ def _apply_sm_mask(ctrl) -> "tuple[int, int]":
     if ctrl.changed(low, high):
         logger.debug(
             "_apply_sm_mask: range changed (%d,%d) → (%d,%d), writing stream mask",
-            ctrl._last_low, ctrl._last_high, low, high,
+            ctrl._last_low,
+            ctrl._last_high,
+            low,
+            high,
         )
         ctrl.set_tpc_range(low, high)
     return low, high
@@ -353,11 +357,11 @@ class CUDAGraphWrapper:
                 _ctrl = _get_sm_ctrl()
                 if _ctrl is not None:
                     _apply_sm_mask(_ctrl)
-                    entry.captured_sm_range = (
-                        _ctrl._last_low, _ctrl._last_high)
+                    entry.captured_sm_range = (_ctrl._last_low, _ctrl._last_high)
                     logger.debug(
                         "Baking SM range (%d, %d) into cudagraph (%s, %s)",
-                        _ctrl._last_low, _ctrl._last_high,
+                        _ctrl._last_low,
+                        _ctrl._last_high,
                         self.runtime_mode.name,
                         entry.batch_descriptor,
                     )
@@ -414,17 +418,27 @@ class CUDAGraphWrapper:
         _ctrl = _get_sm_ctrl()
         if _ctrl is not None:
             low, high = _read_sm_range(_ctrl)
-            if (entry.captured_sm_range is not None
-                    and entry.captured_sm_range != (low, high)):
+            if entry.captured_sm_range is not None and entry.captured_sm_range != (
+                low,
+                high,
+            ):
                 # execute_model should have triggered re-capture before reaching
                 # here. This branch is a safety net for any edge case that slips
                 # through (e.g., partition changed mid-forward).
                 logger.warning(
                     "SM range changed %s → %s without prior re-capture; "
                     "falling back to eager for this request.",
-                    entry.captured_sm_range, (low, high),
+                    entry.captured_sm_range,
+                    (low, high),
                 )
                 _apply_sm_mask(_ctrl)
+
+                # We can clear the cached graph here
+
+                clear_all_graph_entries()
+                gc.collect()  # This shouldn't happen often so it won't slow down
+                # inference
+
                 return self.runnable(*args, **kwargs)
             # Only write to the stream struct if the range actually changed;
             # repeated writes while the previous mini-graph is still in flight
