@@ -48,6 +48,7 @@ def server1():
         "float16",
         "--tensor-parallel-size",
         "1",
+        "--enable-prefix-caching",
     ]
     env = {
         "VLLM_SM_PARTITION_SHM": SHM_NAME_1,
@@ -75,7 +76,6 @@ def server2():
         "float16",
         "--tensor-parallel-size",
         "1",
-        "--enable-prefix-caching",
     ]
     env = {
         "VLLM_SM_PARTITION_SHM": SHM_NAME_2,
