@@ -41,3 +41,16 @@ RUN VLLM_DIR=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__)
 COPY tests /workspace/tests
 
 ENV LIBSMCTRL_PATH=/workspace/libsmctrl/build/libsmctrl.so
+
+# Install kvcached
+RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH} \
+    pip install kvcached --no-build-isolation
+
+# Add kvcached environment variables
+ENV ENABLE_KVCACHED=true
+ENV KVCACHED_AUTOPATCH=1
+ENV KVCACHED_IPC_NAME=VLLM
+
+# Expose the additional ports
+EXPOSE 8080 12346 30000 30001
+
