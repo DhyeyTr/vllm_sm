@@ -136,18 +136,22 @@ async def test_colocated_dynamic_sm_repartition(
         _set_sm_fraction(server1, 0.0, 0.7),
         _set_sm_fraction(server2, 0.7, 1.0),
     )
-    await asyncio.gather(_run(client1, MODEL_1, n=4), _run(client2, MODEL_2, n=4))
+    # Use full N_PROMPTS to ensure CUDA graphs for this batch size are captured
+    # and prefix cache is populated for both models.
+    await asyncio.gather(
+        _run(client1, MODEL_1, n=N_PROMPTS), _run(client2, MODEL_2, n=N_PROMPTS)
+    )
 
     # ── Baseline: Colocated at 70% / 30% ──────────────────────────────
     print("\nRunning baseline: Llama (70% SM) + E5 (30% SM)...")
 
     # We await both models processing batches concurrently
-    t_llama_70, t_opt_30 = await asyncio.gather(
+    t_llama_70, t_e5_30 = await asyncio.gather(
         _run(client1, MODEL_1), _run(client2, MODEL_2)
     )
 
     print(f"Llama (70% SM): {t_llama_70 * 1000:.0f} ms for {N_PROMPTS} prompts")
-    print(f"E5    (30% SM): {t_opt_30 * 1000:.0f} ms for {N_PROMPTS} prompts")
+    print(f"E5    (30% SM): {t_e5_30 * 1000:.0f} ms for {N_PROMPTS} prompts")
 
     # ── Dynamic Update During Inference ───────────────────────────────
     print(
