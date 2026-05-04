@@ -205,7 +205,7 @@ int libsmctrl_set_next_mask(uint64_t mask) {
 // 12.7 tested on 565.77
 // 12.8 tested on 570.124.06
 #define CU_13_0_MASK_OFF 0x51c
-// 13.0 tested on 580.126.20
+// 13.0 tested on 580.126.20; unit-test scan confirmed MASK_OFF=56 (0x4e4+0x38=0x51c)
 
 // Offsets for the stream struct on Jetson aarch64
 #define CU_9_0_MASK_OFF_JETSON 0x128

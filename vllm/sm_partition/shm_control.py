@@ -24,6 +24,13 @@ class SMPartitionControl:
 
     def __init__(self, name: str, total_tpcs: int = 42) -> None:
         self.total_tpcs = total_tpcs
+        # Unlink any stale segment from a prior crashed run before creating.
+        try:
+            _stale = SharedMemory(name=name, create=False, size=_SIZE)
+            _stale.close()
+            _stale.unlink()
+        except FileNotFoundError:
+            pass
         self._shm = SharedMemory(name=name, create=True, size=_SIZE)
         self._arr = np.ndarray((2,), dtype=_DTYPE, buffer=self._shm.buf)
         self._arr[:] = [0.0, 1.0]   # default: full GPU
@@ -40,7 +47,10 @@ class SMPartitionControl:
 
     def close(self) -> None:
         self._shm.close()
-        self._shm.unlink()
+        try:
+            self._shm.unlink()
+        except FileNotFoundError:
+            pass
 
 
 class SMPartitionReader:
@@ -50,6 +60,14 @@ class SMPartitionReader:
         self.total_tpcs = total_tpcs
         self._shm = SharedMemory(name=name, create=False, size=_SIZE)
         self._arr = np.ndarray((2,), dtype=_DTYPE, buffer=self._shm.buf)
+        # Reader never owns the segment — writer calls unlink. Unregister so
+        # that resource_tracker doesn't warn when the worker exits without
+        # an explicit close().
+        try:
+            from multiprocessing import resource_tracker as _rt
+            _rt.unregister(f"/{self._shm.name}", "shared_memory")
+        except Exception:
+            pass
 
     def get_range(self) -> tuple[int, int]:
         """Return (low_tpc, high_tpc) integer indices, always low < high."""

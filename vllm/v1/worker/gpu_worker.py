@@ -750,6 +750,12 @@ class Worker(WorkerBase):
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
 
+    def sm_recapture_pending(self) -> bool:
+        return bool(self.model_runner.sm_recapture_pending())
+
+    def perform_sm_recapture_if_pending(self) -> bool:
+        return bool(self.model_runner.perform_sm_recapture_if_pending())
+
     def profile(self, is_start: bool = True, profile_prefix: str | None = None):
         # Check if profiling is enabled
         if self.profiler_config is None or self.profiler_config.profiler is None:

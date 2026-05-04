@@ -487,6 +487,12 @@ async def run_server_worker(
     if log_config is not None:
         uvicorn_kwargs["log_config"] = log_config
 
+    import os
+    _shm_name = os.environ.get("VLLM_SM_PARTITION_SHM")
+    if _shm_name:
+        from vllm.entrypoints.serve.sm_partition.api_router import init_sm_control
+        init_sm_control(_shm_name)
+
     async with build_async_engine_client(
         args,
         client_config=client_config,

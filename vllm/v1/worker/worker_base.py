@@ -148,6 +148,12 @@ class WorkerBase:
         """Should be called immediately after execute_model iff it returned None."""
         raise NotImplementedError
 
+    def sm_recapture_pending(self) -> bool:
+        return False
+
+    def perform_sm_recapture_if_pending(self) -> bool:
+        return False
+
     def get_cache_block_size_bytes(self) -> int:
         """Return the size of a single cache block, in bytes. Used in
         speculative decoding.

@@ -1,120 +1,123 @@
 """Integration test: SM partitions change at runtime without restarting vLLM.
 
-Prerequisites:
-  - MPS daemon running  (bash /path/to/BulletServe/scripts/start_mps.sh)
-  - libsmctrl.so built  (make -C /path/to/BulletServe/csrc build)
-  - vLLM installed in editable mode  (pip install -e . --no-build-isolation)
-  - LIBSMCTRL_PATH set if libsmctrl.so is not at the default location
+Uses the online OpenAI-compatible API (RemoteOpenAIServer) so tests can hit
+real HTTP endpoints. N concurrent completions requests are fired with
+asyncio.gather to keep the server compute-bound during prefill.
 
 Run:
-  python tests/sm_partition/test_dynamic_repartition.py
-  # or
   pytest tests/sm_partition/test_dynamic_repartition.py -s
 """
-import json
-import os
-import signal
-import subprocess
-import sys
+
+import asyncio
 import time
-import urllib.error
-import urllib.request
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from tests.utils import RemoteOpenAIServer
 
 SHM_NAME = "vllm_sm_test"
-MODEL    = "facebook/opt-125m"
-PORT     = 18765
+MODEL = "meta-llama/Meta-Llama-3-8B"
+N_PROMPTS = 32
+
+# ~480 tokens: long enough to be compute-bound during prefill
+_BASE = (
+    "The quick brown fox jumps over the lazy dog near the river bank. "
+    "Scientists have discovered that quantum entanglement allows particles "
+    "to be correlated across large distances instantaneously. "
+    "The global economy is influenced by many factors including trade policy, "
+    "technological innovation, and geopolitical stability. "
+)
+LONG_PROMPT = (_BASE * 8).strip()
 
 
-def _wait_for_server(timeout: int = 120) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            urllib.request.urlopen(
-                f"http://localhost:{PORT}/health", timeout=2)
-            return
-        except Exception:
-            time.sleep(1)
-    raise TimeoutError("vLLM server did not start within timeout")
+@pytest.fixture(scope="module")
+def server():
+    args = [
+        "--gpu-memory-utilization",
+        "0.9",
+        "--max-num-seqs",
+        "256",
+        "--dtype",
+        "float16",
+    ]
+    with RemoteOpenAIServer(
+        MODEL,
+        args,
+        env_dict={"VLLM_SM_PARTITION_SHM": SHM_NAME},
+    ) as remote_server:
+        yield remote_server
 
 
-def _time_requests(n: int = 5) -> float:
-    """Return mean seconds-per-request for n completions."""
-    payload = json.dumps({
-        "model": MODEL, "prompt": "The capital of France is",
-        "max_tokens": 32, "temperature": 0.0,
-    }).encode()
+@pytest_asyncio.fixture
+async def client(server):
+    async with server.get_async_client() as async_client:
+        yield async_client
+
+
+async def _run(client, n: int = N_PROMPTS) -> float:
+    """Return wall-clock seconds for n concurrent completions requests."""
+    prompts = [LONG_PROMPT + f" Request {i}." for i in range(n)]
     t0 = time.perf_counter()
-    for _ in range(n):
-        req = urllib.request.Request(
-            f"http://localhost:{PORT}/v1/completions",
-            data=payload,
-            headers={"Content-Type": "application/json"},
+    await asyncio.gather(
+        *[
+            client.completions.create(
+                model=MODEL,
+                prompt=p,
+                max_tokens=16,
+                temperature=0.0,
+            )
+            for p in prompts
+        ]
+    )
+    return time.perf_counter() - t0
+
+
+async def _set_sm_fraction(server: RemoteOpenAIServer, low: float, high: float) -> None:
+    transport = httpx.AsyncHTTPTransport(uds=server.uds) if server.uds else None
+    async with httpx.AsyncClient(transport=transport, timeout=30.0) as http_client:
+        response = await http_client.post(
+            server.url_for("v1", "sm_partition"),
+            json={"low_fraction": low, "high_fraction": high},
         )
-        urllib.request.urlopen(req, timeout=60).read()
-    return (time.perf_counter() - t0) / n
+    response.raise_for_status()
 
 
-def test_dynamic_sm_repartition() -> None:
-    from vllm.sm_partition.shm_control import SMPartitionControl
+@pytest.mark.asyncio
+async def test_dynamic_sm_repartition(server, client) -> None:
+    # ── Warmup ───────────────────────────────────────────────────────
+    print("\nWarming up...")
+    await _set_sm_fraction(server, 0.0, 1.0)
+    await _run(client, n=4)
 
-    ctrl = SMPartitionControl(SHM_NAME)
-    ctrl.set_fraction(0.0, 1.0)  # start: full GPU
+    # ── Baseline: full GPU (42 TPCs) ──────────────────────────────────
+    await _set_sm_fraction(server, 0.0, 1.0)
+    time.sleep(0.5)
+    t_full = await _run(client)
+    print(f"Full GPU  (100%): {t_full * 1000:.0f} ms for {N_PROMPTS} prompts")
 
-    env = {
-        **os.environ,
-        "VLLM_SM_PARTITION_SHM": SHM_NAME,
-        "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": "100",
-    }
-    if "LIBSMCTRL_PATH" not in env:
-        # Default location relative to this repo
-        default = os.path.join(
-            os.path.dirname(__file__), "../..",
-            "libsmctrl/build/libsmctrl.so")
-        env["LIBSMCTRL_PATH"] = os.path.abspath(default)
+    # ── Restrict to ~25% of TPCs (~10 TPCs) ──────────────────────────
+    await _set_sm_fraction(server, 0.0, 0.25)
+    time.sleep(0.5)
+    await _run(client, n=4)  # flush in-flight work, warm new mask
+    t_quarter = await _run(client)
+    print(f"Quarter GPU (25%): {t_quarter * 1000:.0f} ms for {N_PROMPTS} prompts")
 
-    server = subprocess.Popen(
-        [
-            sys.executable, "-m", "vllm.entrypoints.openai.api_server",
-            "--model", MODEL,
-            "--port", str(PORT),
-            "--enforce-eager",           # mask takes effect immediately
-            "--gpu-memory-utilization", "0.45",
-        ],
-        env=env,
+    # ── Restore to full GPU ───────────────────────────────────────────
+    await _set_sm_fraction(server, 0.0, 1.0)
+    time.sleep(0.5)
+    await _run(client, n=4)
+    t_restore = await _run(client)
+    print(f"Restored  (100%): {t_restore * 1000:.0f} ms for {N_PROMPTS} prompts")
+
+    assert t_quarter > t_full * 1.5, (
+        f"Expected ≥50% higher time at 25% SM, got "
+        f"{t_quarter * 1000:.0f} ms vs {t_full * 1000:.0f} ms baseline"
+    )
+    assert t_restore < t_quarter * 0.75, (
+        f"Expected time to recover (≤75% of restricted) after restore, got "
+        f"{t_restore * 1000:.0f} ms vs {t_quarter * 1000:.0f} ms"
     )
 
-    try:
-        _wait_for_server()
-
-        # ── Baseline: full GPU (42 TPCs on A6000) ──────────────────────────
-        t_full = _time_requests(5)
-        print(f"\nFull GPU  (100%): {t_full * 1000:.1f} ms/req")
-
-        # ── Reduce to ~25% of TPCs ─────────────────────────────────────────
-        ctrl.set_fraction(0.0, 0.25)
-        time.sleep(0.2)  # next forward picks it up
-        t_quarter = _time_requests(5)
-        print(f"Quarter GPU (25%): {t_quarter * 1000:.1f} ms/req")
-
-        # ── Restore to full GPU ────────────────────────────────────────────
-        ctrl.set_fraction(0.0, 1.0)
-        time.sleep(0.2)
-        t_restore = _time_requests(5)
-        print(f"Restored  (100%): {t_restore * 1000:.1f} ms/req")
-
-        assert t_quarter > t_full * 1.3, (
-            f"Expected higher latency at 25% SM, got "
-            f"{t_quarter * 1000:.1f} ms vs {t_full * 1000:.1f} ms baseline")
-        assert t_restore < t_quarter * 0.85, (
-            f"Expected latency to recover after restore, got "
-            f"{t_restore * 1000:.1f} ms vs {t_quarter * 1000:.1f} ms")
-
-        print("\nPASS: dynamic SM repartitioning verified")
-    finally:
-        server.send_signal(signal.SIGTERM)
-        server.wait(timeout=15)
-        ctrl.close()
-
-
-if __name__ == "__main__":
-    test_dynamic_sm_repartition()
+    print("\nPASS: dynamic SM repartitioning verified")

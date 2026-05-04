@@ -1,5 +1,5 @@
 // Validates libsmctrl_set_stream_mask_ext() on CUDA 13.0 (driver 580.x).
-// CU_13_0_MASK_OFF = 0x4e4, confirmed on driver 580.126.20.
+// CU_13_0_MASK_OFF = 0x51c, confirmed on driver 580.126.20 via unit-test scan (MASK_OFF=56).
 #include <cuda.h>
 #include <stdio.h>
 #include "libsmctrl_test_mask_shared.h"

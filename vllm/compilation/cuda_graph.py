@@ -3,6 +3,7 @@
 
 import dataclasses
 import os as _os
+import weakref as _weakref
 from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -29,6 +30,30 @@ logger = init_logger(__name__)
 _sm_reader: "_SMReader | None" = None
 _last_sm_range: "tuple[int, int] | None" = None
 
+_all_wrappers: "list[_weakref.ref[CUDAGraphWrapper]]" = []
+
+
+def clear_all_graph_entries() -> None:
+    """Clear every CUDAGraphWrapper's entry cache and rotate to a fresh graph pool.
+
+    Rotating the pool is required for recapture correctness. When old CUDAGraph
+    objects are destroyed (use_count → 0 for their pool blocks), those "dead"
+    blocks remain in PyTorch's pool tracking structures. If the same pool handle
+    is reused for new captures, capture_begin iterates over the pool and asserts
+    use_count > 0 for every block — failing on the stale zero-count blocks.
+    Giving all wrappers a new pool handle means new captures go into a clean,
+    empty pool while old graphs hold the old handle until they are GC'd.
+    """
+    new_pool = torch.cuda.graph_pool_handle()
+    for ref in list(_all_wrappers):
+        wrapper = ref()
+        if wrapper is not None:
+            for entry in wrapper.concrete_cudagraph_entries.values():
+                entry.cudagraph = None  # free old CUDAGraph objects promptly
+            wrapper.concrete_cudagraph_entries.clear()
+            if wrapper.graph_pool is not None:
+                wrapper.graph_pool = new_pool
+
 
 def _read_sm_range(ctrl) -> "tuple[int, int]":
     """Read the current TPC range from shared memory."""
@@ -42,9 +67,22 @@ def _read_sm_range(ctrl) -> "tuple[int, int]":
 
 
 def _apply_sm_mask(ctrl) -> "tuple[int, int]":
-    """Apply the current shm TPC range to the active CUDA stream. Returns (low, high)."""
+    """Apply the current shm TPC range to the active CUDA stream. Returns (low, high).
+
+    Skips the libsmctrl write when the range is unchanged to avoid a hardware
+    race: writing to the stream struct while kernels from the previous layer are
+    still executing can corrupt dispatch if the new mask disables those TPCs.
+    """
     low, high = _read_sm_range(ctrl)
-    ctrl.set_tpc_range(low, high)
+    if ctrl.changed(low, high):
+        logger.debug(
+            "_apply_sm_mask: range changed (%d,%d) → (%d,%d), writing stream mask",
+            ctrl._last_low,
+            ctrl._last_high,
+            low,
+            high,
+        )
+        ctrl.set_tpc_range(low, high)
     return low, high
 
 
@@ -153,6 +191,10 @@ class CUDAGraphEntry:
     # during capture, and check if they are the same during replay
     input_addresses: list[int] | None = None
 
+    # TPC range active when this graph was captured; used to detect whether
+    # the SM partition changed and a re-capture is needed.
+    captured_sm_range: "tuple[int, int] | None" = None
+
 
 @dataclasses.dataclass
 class CUDAGraphOptions:
@@ -215,6 +257,7 @@ class CUDAGraphWrapper:
         # the entries for different batch descriptors that we need to capture
         # cudagraphs for.
         self.concrete_cudagraph_entries: dict[BatchDescriptor, CUDAGraphEntry] = {}
+        _all_wrappers.append(_weakref.ref(self))
 
     def __getattr__(self, key: str) -> Any:
         # allow accessing the attributes of the runnable.
@@ -246,7 +289,15 @@ class CUDAGraphWrapper:
             # runtime modes.
             _ctrl = _get_sm_ctrl()
             if _ctrl is not None:
-                _apply_sm_mask(_ctrl)
+                if torch.cuda.is_current_stream_capturing():
+                    logger.debug(
+                        "Skipping _apply_sm_mask inside graph capture context "
+                        "(mode=%s, wrapper=%s)",
+                        cudagraph_runtime_mode,
+                        self.runtime_mode.name,
+                    )
+                else:
+                    _apply_sm_mask(_ctrl)
             return self.runnable(*args, **kwargs)
 
         assert batch_descriptor is not None
@@ -298,6 +349,22 @@ class CUDAGraphWrapper:
                 # Ensure any pre-capture prefetches from offloader are complete.
                 get_offloader().sync_prev_onload()
 
+                # Apply SM mask BEFORE entering graph recording mode.
+                # libsmctrl writes to the stream struct at a fixed offset; doing
+                # so while the stream is in CUDA-graph recording mode can corrupt
+                # CUDA's internal capture state, causing cudaErrorIllegalAddress.
+                _ctrl = _get_sm_ctrl()
+                if _ctrl is not None:
+                    _apply_sm_mask(_ctrl)
+                    entry.captured_sm_range = (_ctrl._last_low, _ctrl._last_high)
+                    logger.debug(
+                        "Baking SM range (%d, %d) into cudagraph (%s, %s)",
+                        _ctrl._last_low,
+                        _ctrl._last_high,
+                        self.runtime_mode.name,
+                        entry.batch_descriptor,
+                    )
+
                 # mind-exploding: carefully manage the reference and memory.
                 with torch.cuda.graph(
                     cudagraph,
@@ -305,9 +372,6 @@ class CUDAGraphWrapper:
                     stream=current_stream(),
                 ):
                     # `output` is managed by pytorch's cudagraph pool
-                    _ctrl = _get_sm_ctrl()
-                    if _ctrl is not None:
-                        _apply_sm_mask(_ctrl)
                     output = self.runnable(*args, **kwargs)
                     # Join offloader's copy stream after forward to avoid
                     # unjoined stream error. The last layer's start_prefetch
@@ -353,15 +417,27 @@ class CUDAGraphWrapper:
         _ctrl = _get_sm_ctrl()
         if _ctrl is not None:
             low, high = _read_sm_range(_ctrl)
+            if entry.captured_sm_range is not None and entry.captured_sm_range != (
+                low,
+                high,
+            ):
+                # execute_model should have triggered re-capture before reaching
+                # here. This branch is a safety net for any edge case that slips
+                # through (e.g., partition changed mid-forward).
+                logger.warning(
+                    "SM range changed %s → %s without prior re-capture; "
+                    "falling back to eager for this request.",
+                    entry.captured_sm_range,
+                    (low, high),
+                )
+                _apply_sm_mask(_ctrl)
+
+                return self.runnable(*args, **kwargs)
+            # Only write to the stream struct if the range actually changed;
+            # repeated writes while the previous mini-graph is still in flight
+            # can corrupt dispatch when the mask disables active TPCs.
             if _ctrl.changed(low, high):
-                # Mask is baked into QMDs at capture time, so a changed
-                # partition requires re-capture with the new mask.
-                self.concrete_cudagraph_entries.clear()
-                # Fall through: the cleared cache triggers capture on the
-                # next call, which will apply the updated mask.
                 _ctrl.set_tpc_range(low, high)
-                return self(*args, **kwargs)
-            _ctrl.set_tpc_range(low, high)
 
         entry.cudagraph.replay()
         return entry.output

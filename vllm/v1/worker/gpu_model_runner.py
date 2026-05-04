@@ -9,7 +9,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import reduce
@@ -23,7 +23,11 @@ from tqdm import tqdm
 
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cuda_graph import (
+    CUDAGraphStat,
+    CUDAGraphWrapper,
+    clear_all_graph_entries,
+)
 from vllm.compilation.monitor import set_cudagraph_capturing_enabled
 from vllm.config import (
     CompilationMode,
@@ -106,6 +110,7 @@ from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.nvtx_pytorch_hooks import PytHooks
 from vllm.utils.platform_utils import is_pin_memory_available, num_compute_units
 from vllm.utils.torch_utils import (
+    current_stream,
     get_dtype_size,
     kv_cache_dtype_str_to_dtype,
 )
@@ -215,6 +220,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         invalid_req_indices: list[int],
         async_output_copy_stream: torch.cuda.Stream,
         vocab_size: int,
+        prepare_inputs_event: torch.Event | None = None,
     ):
         self._model_runner_output = model_runner_output
         self._invalid_req_indices = invalid_req_indices
@@ -230,8 +236,17 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
 
         # Initiate the copy on a separate stream, but do not synchronize it.
         default_stream = torch.cuda.current_stream()
+        logger.debug(
+            "Async output copy start: thread=%d default_stream=0x%x "
+            "async_stream=0x%x t=%.6f",
+            threading.get_ident(),
+            default_stream.cuda_stream,
+            async_output_copy_stream.cuda_stream,
+            time.monotonic(),
+        )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
+
             self.sampled_token_ids_cpu = self._sampled_token_ids.to(
                 "cpu", non_blocking=True
             )
@@ -241,6 +256,14 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                 else None
             )
             self.async_copy_ready_event.record()
+            if prepare_inputs_event is not None:
+                prepare_inputs_event.record(async_output_copy_stream)
+        logger.debug(
+            "Async output copy enqueued: thread=%d async_stream=0x%x t=%.6f",
+            threading.get_ident(),
+            async_output_copy_stream.cuda_stream,
+            time.monotonic(),
+        )
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -326,6 +349,7 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
         raw_pooler_output: PoolerOutput,
         finished_mask: list[bool],
         async_output_copy_stream: torch.cuda.Stream,
+        prepare_inputs_event: torch.Event | None = None,
     ):
         self._model_runner_output = model_runner_output
 
@@ -338,6 +362,14 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
 
         # Initiate the copy on a separate stream, but do not synchronize it.
         default_stream = torch.cuda.current_stream()
+        logger.debug(
+            "Async pooler copy start: thread=%d default_stream=0x%x "
+            "async_stream=0x%x t=%.6f",
+            threading.get_ident(),
+            default_stream.cuda_stream,
+            async_output_copy_stream.cuda_stream,
+            time.monotonic(),
+        )
         with torch.cuda.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
             self._model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
@@ -345,6 +377,14 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
                 finished_mask=finished_mask,
             )
             self.async_copy_ready_event.record()
+            if prepare_inputs_event is not None:
+                prepare_inputs_event.record(async_output_copy_stream)
+        logger.debug(
+            "Async pooler copy enqueued: thread=%d async_stream=0x%x t=%.6f",
+            threading.get_ident(),
+            async_output_copy_stream.cuda_stream,
+            time.monotonic(),
+        )
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -549,14 +589,53 @@ class GPUModelRunner(
         self.comm_stream = torch.cuda.Stream()
 
         # SM partition (no-op unless VLLM_SM_PARTITION_SHM env var is set)
+        import sys as _sys
+
+        _sm_dbg = bool(os.environ.get("VLLM_SM_DEBUG"))
         from vllm.sm_partition.controller import get_controller as _get_sm_ctrl
         from vllm.sm_partition.shm_control import SMPartitionReader as _SMReader
+
+        _sm_env = os.environ.get("VLLM_SM_PARTITION_SHM", "")
+        if _sm_dbg:
+            print(
+                f"[GPUModelRunner pid={os.getpid()}] VLLM_SM_PARTITION_SHM={_sm_env!r}",
+                file=_sys.stderr,
+                flush=True,
+            )
         self._sm_ctrl = _get_sm_ctrl()
         self._sm_reader: "_SMReader | None" = None
+        self._sm_stream: "torch.cuda.Stream | None" = None
+        self._sm_recapture_pending = False
+        self._sm_recapture_in_progress = False
+        self._sm_last_range: "tuple[int, int] | None" = None
         if self._sm_ctrl is not None:
             _shm_name = os.environ.get("VLLM_SM_PARTITION_SHM", "")
             if _shm_name:
                 self._sm_reader = _SMReader(_shm_name, self._sm_ctrl.total_tpcs)
+            # Dedicated non-default stream so libsmctrl_set_stream_mask has a valid handle
+            self._sm_stream = torch.cuda.Stream()
+            self._sm_ctrl.update_stream(self._sm_stream.cuda_stream)
+            self._sm_last_range = (
+                self._sm_reader.get_range()
+                if self._sm_reader
+                else (0, self._sm_ctrl.total_tpcs)
+            )
+            if _sm_dbg:
+                print(
+                    f"[GPUModelRunner pid={os.getpid()}] SM ctrl OK "
+                    f"tpcs={self._sm_ctrl.total_tpcs} "
+                    f"stream=0x{self._sm_stream.cuda_stream:x} "
+                    f"reader={'OK' if self._sm_reader else 'NONE'}",
+                    file=_sys.stderr,
+                    flush=True,
+                )
+        elif _sm_dbg:
+            print(
+                f"[GPUModelRunner pid={os.getpid()}] "
+                f"SM ctrl is None — masking disabled",
+                file=_sys.stderr,
+                flush=True,
+            )
 
         # Input Batch
         # NOTE(Chen): Ideally, we should initialize the input batch inside
@@ -606,6 +685,13 @@ class GPUModelRunner(
         if self.use_async_scheduling:
             self.async_output_copy_stream = torch.cuda.Stream()
             self.prepare_inputs_event = torch.Event()
+            logger.debug(
+                "Async scheduling streams: async_output_copy_stream=0x%x "
+                "thread=%d t=%.6f",
+                self.async_output_copy_stream.cuda_stream,
+                threading.get_ident(),
+                time.monotonic(),
+            )
 
         # Cache the device properties.
         self._init_device_properties()
@@ -2793,6 +2879,7 @@ class GPUModelRunner(
                 raw_pooler_output=raw_pooler_output,
                 finished_mask=finished_mask,
                 async_output_copy_stream=self.async_output_copy_stream,
+                prepare_inputs_event=self.prepare_inputs_event,
             )
 
         model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
@@ -3413,6 +3500,49 @@ class GPUModelRunner(
             )
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+
+        # Check SM partition change BEFORE preparing batch inputs.
+        # _recapture_cudagraphs_for_sm_change() calls _dummy_run() which
+        # shares the same persistent GPU buffers (seq_lens, query_start_loc,
+        # input_ids, etc.) as execute_model.  If re-capture runs AFTER
+        # synchronize_input_prep() has populated those buffers for the real
+        # batch, the dummy runs overwrite them and the subsequent forward pass
+        # reads corrupted attention metadata, causing FA to access KV cache
+        # out-of-bounds (cudaErrorIllegalAddress).  Calling re-capture here,
+        # before synchronize_input_prep(), guarantees the real batch's inputs
+        # are prepared after all dummy runs complete.
+        if self._sm_ctrl is not None and self._sm_reader is not None:
+            _sm_low, _sm_high = self._sm_reader.get_range()
+            if (_sm_low, _sm_high) != self._sm_last_range:
+                _default_stream = torch.cuda.current_stream()
+                _default_handle = f"0x{_default_stream.cuda_stream:x}"
+                _sm_handle = (
+                    f"0x{self._sm_stream.cuda_stream:x}"
+                    if self._sm_stream is not None
+                    else "none"
+                )
+                logger.debug(
+                    "SM change detected before input prep: range=(%d, %d) "
+                    "num_scheduled_tokens=%d thread=%d default_stream=%s "
+                    "sm_stream=%s t=%.6f",
+                    _sm_low,
+                    _sm_high,
+                    num_scheduled_tokens,
+                    threading.get_ident(),
+                    _default_handle,
+                    _sm_handle,
+                    time.monotonic(),
+                )
+                if not self._sm_recapture_pending:
+                    logger.info(
+                        "SM partition changed to (%d, %d); deferring CUDA "
+                        "graph re-capture until in-flight requests drain.",
+                        _sm_low,
+                        _sm_high,
+                    )
+                self._sm_recapture_pending = True
+                self._sm_last_range = (_sm_low, _sm_high)
+
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
             self.synchronize_input_prep(),
@@ -3604,7 +3734,13 @@ class GPUModelRunner(
         # When spec decode is enabled, delay clearing connector metadata
         # until after draft model runs in sample_tokens.
         clear_kv_metadata = self.speculative_config is None
+        _sm_stream_ctx = (
+            torch.cuda.stream(self._sm_stream)
+            if self._sm_stream is not None
+            else nullcontext()
+        )
         with (
+            _sm_stream_ctx,
             set_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -3621,12 +3757,40 @@ class GPUModelRunner(
                 scheduler_output, clear_metadata=clear_kv_metadata
             ) as kv_connector_output,
         ):
+            if self._sm_stream is not None:
+                _sm_handle = f"0x{self._sm_stream.cuda_stream:x}"
+                _current_handle = f"0x{torch.cuda.current_stream().cuda_stream:x}"
+                logger.debug(
+                    "Forward enter: cudagraph_mode=%s thread=%d current_stream=%s "
+                    "sm_stream=%s t=%.6f",
+                    cudagraph_mode,
+                    threading.get_ident(),
+                    _current_handle,
+                    _sm_handle,
+                    time.monotonic(),
+                )
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
                 intermediate_tensors=intermediate_tensors,
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
+            )
+
+        # _sm_stream context has now exited. Post-processing (logits, sampling)
+        # runs on the default stream. Insert a stream dependency so it does not
+        # read hidden_states before _sm_stream has finished writing them.
+        # Without this, restricted TPC runs (slower GPU) race against the default
+        # stream reaching hidden_states[logits_indices] before _sm_stream flushes.
+        if self._sm_stream is not None:
+            torch.cuda.current_stream().wait_stream(self._sm_stream)
+            logger.debug(
+                "Post-forward wait_stream: thread=%d default_stream=0x%x "
+                "sm_stream=0x%x t=%.6f",
+                threading.get_ident(),
+                torch.cuda.current_stream().cuda_stream,
+                self._sm_stream.cuda_stream,
+                time.monotonic(),
             )
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
@@ -3899,6 +4063,7 @@ class GPUModelRunner(
                 invalid_req_indices=invalid_req_indices,
                 async_output_copy_stream=self.async_output_copy_stream,
                 vocab_size=self.input_batch.vocab_size,
+                prepare_inputs_event=self.prepare_inputs_event,
             )
         with record_function_or_nullcontext(
             "gpu_model_runner: set_async_sampled_token_ids"
@@ -4971,10 +5136,6 @@ class GPUModelRunner(
                 if num_tokens_across_dp is not None:
                     num_tokens_across_dp[:] = num_tokens_padded
 
-            if self._sm_ctrl is not None and self._sm_reader is not None:
-                _low, _high = self._sm_reader.get_range()
-                self._sm_ctrl.set_tpc_range(_low, _high)
-
             with (
                 self.maybe_randomize_inputs(input_ids, inputs_embeds),
                 set_forward_context(
@@ -5380,10 +5541,110 @@ class GPUModelRunner(
         )
         return cuda_graph_size
 
+    def sm_recapture_pending(self) -> bool:
+        return self._sm_recapture_pending
+
+    def perform_sm_recapture_if_pending(self) -> bool:
+        if not self._sm_recapture_pending:
+            return False
+        if self._sm_recapture_in_progress:
+            return False
+        if self._sm_ctrl is None or self._sm_reader is None:
+            self._sm_recapture_pending = False
+            return False
+
+        self._sm_recapture_in_progress = True
+        try:
+            self._sm_recapture_pending = False
+            self._recapture_cudagraphs_for_sm_change()
+            return True
+        finally:
+            self._sm_recapture_in_progress = False
+
+    def _recapture_cudagraphs_for_sm_change(self) -> None:
+        """Re-capture all CUDA graphs after an SM partition change.
+
+        Applies the new TPC range to _sm_stream, clears the cached graphs,
+        then re-runs the capture loop. Graphs are captured directly on
+        _sm_stream (bypassing graph_capture's fresh-stream creation) so that
+        replay() also runs on _sm_stream where the TPC mask takes effect.
+
+        Blocks the current inference request while re-capturing (~5-30s).
+        """
+        assert self._sm_ctrl is not None and self._sm_reader is not None
+        low, high = self._sm_reader.get_range()
+
+        # Flush all in-flight GPU work before patching the stream mask or
+        # destroying the old CUDA graph objects. If a previous graph replay
+        # is still executing while we free pool memory, the GPU will fault.
+        logger.debug(
+            "SM re-capture begin: range=(%d, %d) thread=%d default_stream=0x%x "
+            "sm_stream=%s t=%.6f",
+            low,
+            high,
+            threading.get_ident(),
+            torch.cuda.current_stream().cuda_stream,
+            f"0x{self._sm_stream.cuda_stream:x}",
+            time.monotonic(),
+        )
+        torch.cuda.synchronize()
+
+        self._sm_ctrl.set_tpc_range(low, high)
+        logger.info(
+            "SM partition changed to (%d, %d); re-capturing CUDA graphs "
+            "(this will take a few seconds).",
+            low,
+            high,
+        )
+
+        clear_all_graph_entries()
+        gc.collect()  # destroy old torch.cuda.CUDAGraph Python objects promptly
+
+        set_cudagraph_capturing_enabled(True)
+        try:
+            # Capture on _sm_stream, not on graph_capture()'s fresh stream.
+            # graph_capture() switches to a brand-new stream, so graphs
+            # captured inside it replay on that stream — not _sm_stream —
+            # making the TPC mask irrelevant. Capturing directly on _sm_stream
+            # ensures replay() runs on _sm_stream where the mask applies.
+            with torch.cuda.stream(self._sm_stream):
+                capture_descs = list(self.cudagraph_dispatcher.get_capture_descs())
+                logger.debug(
+                    "Re-capture: %d mode-group(s) to process on _sm_stream",
+                    len(capture_descs),
+                )
+                for runtime_mode, batch_descs in capture_descs:
+                    logger.debug(
+                        "Re-capture group: mode=%s n_descs=%d",
+                        runtime_mode.name,
+                        len(batch_descs),
+                    )
+                    self._capture_cudagraphs(
+                        batch_descriptors=batch_descs,
+                        cudagraph_runtime_mode=runtime_mode,
+                        skip_warmup=True,
+                    )
+                    logger.debug(
+                        "Re-capture group done: mode=%s",
+                        runtime_mode.name,
+                    )
+                logger.debug("Re-capture: all groups done, synchronizing...")
+                torch.cuda.synchronize()
+                logger.debug(
+                    "Re-capture: device synchronized thread=%d t=%.6f",
+                    threading.get_ident(),
+                    time.monotonic(),
+                )
+        finally:
+            set_cudagraph_capturing_enabled(False)
+        gc.collect()
+        logger.info("CUDA graph re-capture complete.")
+
     def _capture_cudagraphs(
         self,
         batch_descriptors: list[BatchDescriptor],
         cudagraph_runtime_mode: CUDAGraphMode,
+        skip_warmup: bool = False,
     ):
         assert (
             cudagraph_runtime_mode != CUDAGraphMode.NONE
@@ -5435,7 +5696,17 @@ class GPUModelRunner(
                 )
             )
 
-            for _ in range(self.compilation_config.cudagraph_num_of_warmups):
+            num_warmups = (
+                0 if skip_warmup else self.compilation_config.cudagraph_num_of_warmups
+            )
+            if skip_warmup:
+                logger.debug(
+                    "skip_warmup=True: skipping %d warmup(s) for (%s, ntok=%d)",
+                    self.compilation_config.cudagraph_num_of_warmups,
+                    cudagraph_runtime_mode.name,
+                    num_tokens,
+                )
+            for _ in range(num_warmups):
                 # Use CUDAGraphRuntimeStyle.NONE (default) for warmup.
                 # But be careful, warm up with `NONE` is orthogonal to
                 # if we want to warm up attention or not. This is
@@ -5450,12 +5721,23 @@ class GPUModelRunner(
                 )
 
             # Capture run
+            logger.debug(
+                "Starting graph capture: mode=%s ntok=%d microbatch=%s",
+                cudagraph_runtime_mode.name,
+                num_tokens,
+                allow_microbatching,
+            )
             dummy_run(
                 num_tokens,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
                 allow_microbatching=allow_microbatching,
                 num_active_loras=num_active_loras,
                 is_graph_capturing=True,
+            )
+            logger.debug(
+                "Graph capture done: mode=%s ntok=%d",
+                cudagraph_runtime_mode.name,
+                num_tokens,
             )
         self.maybe_remove_all_loras(self.lora_config)
 
