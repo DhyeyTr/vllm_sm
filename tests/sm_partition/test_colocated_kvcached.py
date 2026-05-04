@@ -81,6 +81,8 @@ def server2():
     ]
     env = {
         "VLLM_SM_PARTITION_SHM": SHM_NAME_2,
+        "ENABLE_KVCACHED": "false",
+        "KVCACHED_AUTOPATCH": "0",
     }
     with RemoteOpenAIServer(
         MODEL_2,
