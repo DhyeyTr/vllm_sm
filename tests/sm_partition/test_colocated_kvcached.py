@@ -42,10 +42,12 @@ LONG_PROMPT = (_BASE * 8).strip()
 def server1():
     """Server for Model 1: Elastic memory via kvcached, constrained by SHM_NAME_1."""
     args = [
-        "--max-num-seqs", "256",
-        "--dtype", "float16",
-        "--tensor-parallel-size", "1",
-        "--enable-prefix-caching",
+        "--max-num-seqs",
+        "256",
+        "--dtype",
+        "float16",
+        "--tensor-parallel-size",
+        "1",
     ]
     env = {
         "VLLM_SM_PARTITION_SHM": SHM_NAME_1,
@@ -67,9 +69,12 @@ def server1():
 def server2():
     """Server for Model 2: Elastic memory via kvcached, constrained by SHM_NAME_2."""
     args = [
-        "--max-num-seqs", "256",
-        "--dtype", "float16",
-        "--tensor-parallel-size", "1",
+        "--max-num-seqs",
+        "256",
+        "--dtype",
+        "float16",
+        "--tensor-parallel-size",
+        "1",
         "--enable-prefix-caching",
     ]
     env = {
@@ -205,4 +210,6 @@ async def test_colocated_dynamic_sm_repartition_kvcached(
         f"{t_llama_50 * 1000:.0f} ms vs {t_llama_70 * 1000:.0f} ms"
     )
 
-    print("\nPASS: Colocated dynamic SM repartitioning verified successfully with kvcached")
+    print(
+        "\nPASS: Colocated dynamic SM repartitioning verified successfully with kvcached"
+    )
