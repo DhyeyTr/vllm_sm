@@ -12,11 +12,12 @@ Usage (vLLM worker process — read-only):
     low, high = reader.get_range()   # returns integer TPC indices
     reader.close()
 """
+
 import numpy as np
 from multiprocessing.shared_memory import SharedMemory
 
-_DTYPE = np.float64          # two float64s: (low_frac, high_frac)
-_SIZE  = 2 * np.dtype(_DTYPE).itemsize  # 16 bytes
+_DTYPE = np.float64  # two float64s: (low_frac, high_frac)
+_SIZE = 2 * np.dtype(_DTYPE).itemsize  # 16 bytes
 
 
 class SMPartitionControl:
@@ -24,16 +25,14 @@ class SMPartitionControl:
 
     def __init__(self, name: str, total_tpcs: int = 42) -> None:
         self.total_tpcs = total_tpcs
-        # Unlink any stale segment from a prior crashed run before creating.
         try:
-            _stale = SharedMemory(name=name, create=False, size=_SIZE)
-            _stale.close()
-            _stale.unlink()
+            self._shm = SharedMemory(name=name, create=False, size=_SIZE)
         except FileNotFoundError:
-            pass
-        self._shm = SharedMemory(name=name, create=True, size=_SIZE)
+            self._shm = SharedMemory(name=name, create=True, size=_SIZE)
+            self._arr = np.ndarray((2,), dtype=_DTYPE, buffer=self._shm.buf)
+            self._arr[:] = [0.0, 1.0]  # Start with full GPU access
+            return
         self._arr = np.ndarray((2,), dtype=_DTYPE, buffer=self._shm.buf)
-        self._arr[:] = [0.0, 1.0]   # default: full GPU
 
     def set_fraction(self, low_frac: float, high_frac: float) -> None:
         """Set the TPC allocation as fractions of total_tpcs.
@@ -65,15 +64,22 @@ class SMPartitionReader:
         # an explicit close().
         try:
             from multiprocessing import resource_tracker as _rt
+
             _rt.unregister(f"/{self._shm.name}", "shared_memory")
         except Exception:
             pass
 
     def get_range(self) -> tuple[int, int]:
         """Return (low_tpc, high_tpc) integer indices, always low < high."""
-        low  = max(0, int(self._arr[0] * self.total_tpcs))
-        high = min(self.total_tpcs,
-                   max(low + 1, int(self._arr[1] * self.total_tpcs)))
+        low_f, high_f = self._arr[0], self._arr[1]
+
+        # Handle uninitialized (all zeros) state as Full GPU. This prevents
+        # falling back to (0, 1) if the Frontend hasn't written yet.
+        if low_f == 0.0 and high_f == 0.0:
+            return 0, self.total_tpcs
+
+        low = max(0, int(low_f * self.total_tpcs))
+        high = min(self.total_tpcs, max(low + 1, int(high_f * self.total_tpcs)))
         return low, high
 
     def close(self) -> None:
