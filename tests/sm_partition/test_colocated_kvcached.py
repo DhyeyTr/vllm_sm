@@ -76,14 +76,11 @@ def server2():
         "float16",
         "--tensor-parallel-size",
         "1",
+        "--gpu-memory-utilization",
+        "0.2",  # Set a low upper bound to prevent OOM, but
     ]
     env = {
         "VLLM_SM_PARTITION_SHM": SHM_NAME_2,
-        "ENABLE_KVCACHED": "true",
-        "KVCACHED_AUTOPATCH": "1",
-        "KVCACHED_IPC_NAME": "kvcached_instance_2",
-        "VLLM_USE_V1": "1",
-        "VLLM_ATTENTION_BACKEND": "FLASH_ATTN",
     }
     with RemoteOpenAIServer(
         MODEL_2,
