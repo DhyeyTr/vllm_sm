@@ -33,6 +33,9 @@ class SMPartitionControl:
             self._arr[:] = [0.0, 1.0]  # Start with full GPU access
             return
         self._arr = np.ndarray((2,), dtype=_DTYPE, buffer=self._shm.buf)
+        # Always reset to full GPU when the control process (Frontend)
+        # starts up, even if attaching to a stale existing segment.
+        self._arr[:] = [0.0, 1.0]
 
     def set_fraction(self, low_frac: float, high_frac: float) -> None:
         """Set the TPC allocation as fractions of total_tpcs.
@@ -71,10 +74,13 @@ class SMPartitionReader:
 
     def get_range(self) -> tuple[int, int]:
         """Return (low_tpc, high_tpc) integer indices, always low < high."""
-        low_f, high_f = self._arr[0], self._arr[1]
+        # Read fractions into local variables.
+        fractions = self._arr[:2]
+        low_f, high_f = fractions[0], fractions[1]
 
-        # Handle uninitialized (all zeros) state as Full GPU. This prevents
-        # falling back to (0, 1) if the Frontend hasn't written yet.
+        # If the memory is zeroed out (uninitialized) or explicitly set to
+        # (0.0, 0.0), return the full GPU range. This prevents falling
+        # back to (0, 1) before the Frontend initializes.
         if low_f == 0.0 and high_f == 0.0:
             return 0, self.total_tpcs
 
