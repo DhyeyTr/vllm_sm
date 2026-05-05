@@ -41,8 +41,13 @@ def init_sm_control(shm_name: Optional[str] = None) -> None:
         # Generate a unique name for this instance to prevent collisions
         # when running multiple vLLM instances on the same host.
         shm_name = f"vllm_sm_{os.getpid()}"
-        # Propagate to workers via the environment.
-        os.environ["VLLM_SM_PARTITION_SHM"] = shm_name
+    elif shm_name == os.environ.get("KVCACHED_IPC_NAME"):
+        # Collision detected: Using the same name for SM partition and
+        # kvcached will corrupt memory. Append a suffix to isolate them.
+        shm_name = f"{shm_name}_sm"
+
+    # Propagate the resolved (and possibly isolated) name to workers.
+    os.environ["VLLM_SM_PARTITION_SHM"] = shm_name
 
     _sm_ctrl = SMPartitionControl(shm_name)
     # Initialize to full GPU so the engine doesn't start restricted.
