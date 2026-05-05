@@ -78,10 +78,12 @@ class SMPartitionReader:
         fractions = self._arr[:2]
         low_f, high_f = fractions[0], fractions[1]
 
-        # If the memory is zeroed out (uninitialized) or explicitly set to
-        # (0.0, 0.0), return the full GPU range. This prevents falling
-        # back to (0, 1) before the Frontend initializes.
-        if low_f == 0.0 and high_f == 0.0:
+        # If the memory is zeroed out (uninitialized) or corrupted (low >= high),
+        # return the full GPU range. This is robust against cases where
+        # shared memory names collide or segments are stale.
+        # Since the API validator enforces low < high, any other state
+        # is considered invalid.
+        if low_f >= high_f:
             return 0, self.total_tpcs
 
         low = max(0, int(low_f * self.total_tpcs))
