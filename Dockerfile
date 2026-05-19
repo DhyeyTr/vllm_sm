@@ -50,6 +50,8 @@ RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH} \
 ENV ENABLE_KVCACHED=true
 ENV KVCACHED_AUTOPATCH=1
 ENV KVCACHED_IPC_NAME=VLLM
+# Default 16000 tokens caps the prefix cache far below num_gpu_blocks; 0 = unlimited
+ENV KVCACHED_MAX_CACHED_TOKENS=0
 
 # Expose the additional ports
 EXPOSE 8080 12346 30000 30001
